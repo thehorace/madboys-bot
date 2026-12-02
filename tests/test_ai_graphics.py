@@ -102,3 +102,35 @@ class ChatGraphicToolTests(GraphicsBase):
             self.assertIsNone(cog.allowed(1, t + 60))
             self.assertIn("for today", cog.allowed(1, t + 120))
             self.assertIsNone(cog.allowed(1, t + 86400))
+
+
+class ToolDeclarationTests(GraphicsBase):
+    def test_no_empty_parameter_objects(self):
+        """Gemini rejects an OBJECT with no properties, which would break every chat question."""
+        def walk(node):
+            if isinstance(node, dict):
+                if node.get("type") == "OBJECT":
+                    self.assertTrue(node.get("properties"), node)
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+        walk(C.TOOL_DECLARATIONS)
+
+
+class TonightPoolTests(GraphicsBase):
+    def test_tonights_players_come_first(self):
+        import time
+        with connect() as conn:   # Engine and Wing only played weeks ago
+            conn.execute("UPDATE matches SET ts=?", (int(time.time()) - 20 * 86400,))
+            conn.execute("INSERT INTO matches (club_id,match_id,match_type,ts,our_goals,opp_goals,opp_name,result,stored_at) "
+                         "SELECT club_id,'tonight',match_type,?,1,0,'X','W','x' FROM matches LIMIT 1", (int(time.time()) - 3600,))
+            conn.execute("INSERT INTO match_players (club_id,match_id,persona_id,name,pos) SELECT club_id,'tonight',persona_id,name,pos "
+                         "FROM match_players WHERE match_id='m1' AND name NOT IN ('Engine','Wing')")
+        with patch("cogs.sessions.available_players", return_value=(None, {})):
+            plan = G.plan_formation(self.guild, "MADBOYS FC", "4-2-3-1", [])
+        picked = {v for v in plan.values() if v}
+        self.assertEqual(len(picked), 5)
+        self.assertNotIn("104", picked)   # Engine
+        self.assertNotIn("106", picked)   # Wing

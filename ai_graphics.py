@@ -31,8 +31,8 @@ def normalise_formation(text: str) -> Optional[str]:
     return None
 
 
-def _recently_active(guild_id: str) -> list[str]:
-    """Linked players with a saved game in the last LATEST_DAYS days (any club)."""
+def _recently_active(guild_id: str, days: float = LATEST_DAYS) -> list[str]:
+    """Linked players with a saved game in the last `days` days (any club)."""
     import time
     from cogs.link import get_all_links
     from db import connect
@@ -42,7 +42,7 @@ def _recently_active(guild_id: str) -> list[str]:
         rows = conn.execute(
             "SELECT DISTINCT LOWER(mp.name) AS n FROM matches m CROSS JOIN match_players mp "
             "ON mp.club_id=m.club_id AND mp.match_id=m.match_id WHERE m.ts>=?",
-            (int(time.time()) - LATEST_DAYS * 86400,)).fetchall()
+            (int(time.time() - days * 86400),)).fetchall()
     return [by_name[r["n"]] for r in rows if r["n"] in by_name]
 
 
@@ -94,9 +94,10 @@ def plan_formation(guild, club_name: str, formation: str, placements: list[str])
         if slot:
             fixed[slot] = _match_member(guild, links, who) or who.strip()[:40]
 
+    # Who to draw: people around right now, else tonight's players (last 12h), else the last 30 days.
     pool, _ = available_players(guild)
     if not pool:
-        pool = _recently_active(gid)
+        pool = _recently_active(gid, 0.5) or _recently_active(gid)
     taken = set(fixed.values())
     pool = [p for p in (pool or []) if p not in taken]
     rest = [s for s in slots if s not in fixed]

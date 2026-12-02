@@ -313,8 +313,7 @@ TOOL_DECLARATIONS = [{"functionDeclarations": [
     {"name": "make_squad_twins_graphic",
      "description": "Draw one graphic listing every active squad member's Player Twin (their real-life footballer "
                     "style match). Use when asked for everyone's / the whole squad's / all of our player twins. "
-                    "A successful call sends the graphic as the entire response.",
-     "parameters": {"type": "OBJECT", "properties": {}}},
+                    "A successful call sends the graphic as the entire response."},   # no parameters: Gemini rejects an empty OBJECT
     {"name": "get_leaderboard", "description": "Rank the squad by a stat.",
      "parameters": {"type": "OBJECT", "properties": {
          "stat": {"type": "STRING", "enum": ["goals", "assists", "goal_contributions", "rating", "motm", "games",
