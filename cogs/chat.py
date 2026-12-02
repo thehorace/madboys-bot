@@ -48,6 +48,9 @@ BOT_PERSONALITY = (os.getenv("BOT_PERSONALITY") or
 HISTORY_CONTEXTS = 128
 HISTORY_PAIRS = 6          # remember the last 6 question/answer pairs per channel
 MAX_TOOL_ROUNDS = 5        # how many lookups Gemini may chain for one question
+COOLDOWN_SECONDS = int(os.getenv("CHAT_COOLDOWN_SECONDS", "10"))   # one question per person per N seconds
+DAILY_LIMIT = int(os.getenv("CHAT_DAILY_LIMIT", "30"))             # questions per person per day (free AI quota)
+GRAPHIC_TOOLS = {"make_formation_graphic", "make_squad_twins_graphic"}
 DISCORD_LIMIT = 2000
 
 
@@ -120,13 +123,13 @@ def tool_player_stats(club_id, player, days=0, *, since=None):
                       SUM(CASE WHEN m.result='W' THEN 1 ELSE 0 END) AS wins,
                       SUM(CASE WHEN m.result='D' THEN 1 ELSE 0 END) AS draws,
                       SUM(CASE WHEN m.result='L' THEN 1 ELSE 0 END) AS losses
-               FROM match_players mp JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
+               FROM match_players mp CROSS JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
                WHERE mp.club_id=? AND mp.name=? COLLATE NOCASE AND m.ts>=?""",
             (club_id, name, since),
         ).fetchone()
         positions = conn.execute(
             """SELECT mp.pos, COUNT(*) AS games FROM match_players mp
-               JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
+               CROSS JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
                WHERE mp.club_id=? AND mp.name=? COLLATE NOCASE AND m.ts>=?
                GROUP BY mp.pos ORDER BY games DESC""",
             (club_id, name, since),
@@ -297,6 +300,21 @@ TOOL_DECLARATIONS = [{"functionDeclarations": [
          "month": {"type": "STRING", "description": "Optional awards month, YYYY-MM."},
          "days": {"type": "INTEGER", "description": "Optional recap window, 1 to 90 days."}},
          "required": ["feature"]}},
+    {"name": "make_formation_graphic",
+     "description": "Draw a pitch graphic of the squad in a formation (e.g. 4-2-3-1). Players are picked automatically "
+                    "from who's around, their builds and recent positions, unless placements are given. "
+                    "Use whenever someone asks for a lineup/formation/tactic graphic, picture or image. "
+                    "A successful call sends the graphic as the entire response.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "formation": {"type": "STRING", "description": "e.g. 4-2-3-1, 4-3-3, 4-4-2, 3-5-2, 5-3-2, 4-1-2-1-2"},
+         "placements": {"type": "ARRAY", "items": {"type": "STRING"},
+                        "description": "Optional fixed spots like 'ST: fauzan0410' or 'Magnet at CB'."}},
+         "required": ["formation"]}},
+    {"name": "make_squad_twins_graphic",
+     "description": "Draw one graphic listing every active squad member's Player Twin (their real-life footballer "
+                    "style match). Use when asked for everyone's / the whole squad's / all of our player twins. "
+                    "A successful call sends the graphic as the entire response.",
+     "parameters": {"type": "OBJECT", "properties": {}}},
     {"name": "get_leaderboard", "description": "Rank the squad by a stat.",
      "parameters": {"type": "OBJECT", "properties": {
          "stat": {"type": "STRING", "enum": ["goals", "assists", "goal_contributions", "rating", "motm", "games",
@@ -350,6 +368,9 @@ def _system_prompt(club_name, asker, asker_ea, catalogue):
         "Use the registered slash command catalogue below as the source of truth for installed features. "
         "Player Twin is /playertwin, which compares a player's EA play style to a real footballer. "
         "Use show_bot_feature for reports it supports. For other installed features, give the exact slash command. "
+        "You CAN make graphics: make_formation_graphic draws the squad in any formation, and "
+        "make_squad_twins_graphic draws everyone's Player Twin in one image. Never say you can't make those. "
+        "You can't draw anything else (no logos, kits or AI art). "
         "Private screens, admin tools, settings and actions must be opened or used with their original commands. "
         "Never claim to have run a slash command or changed anything. "
         "Stats only cover matches the bot has recorded. "
@@ -366,8 +387,24 @@ class ChatCog(commands.Cog):
         self.history = OrderedDict()
         self.session: aiohttp.ClientSession | None = None
         self.api_status = "Waiting for first request" if GEMINI_API_KEY else "GEMINI_API_KEY is missing"
+        self.last_ask: dict[int, float] = {}
+        self.asked_today: dict[tuple[int, str], int] = {}
         if not GEMINI_API_KEY:
             log.warning("GEMINI_API_KEY not set - AI chat is disabled")
+
+    def allowed(self, user_id: int, now: float | None = None) -> str | None:
+        """None if this person may ask now, else a friendly reason. Stops one person using up the free AI quota."""
+        now = now or time.time()
+        day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        wait = COOLDOWN_SECONDS - (now - self.last_ask.get(user_id, 0))
+        if wait > 0:
+            return f"⏳ Give me {int(wait) + 1}s before the next question."
+        if self.asked_today.get((user_id, day), 0) >= DAILY_LIMIT:
+            return f"🧢 That's your {DAILY_LIMIT} questions for today — back tomorrow!"
+        self.last_ask[user_id] = now
+        self.asked_today = {k: v for k, v in self.asked_today.items() if k[1] == day}   # forget older days
+        self.asked_today[(user_id, day)] = self.asked_today.get((user_id, day), 0) + 1
+        return None
 
     async def cog_unload(self):
         if self.session and not self.session.closed:
@@ -500,7 +537,19 @@ class ChatCog(commands.Cog):
                 name, args = call.get("name"), call.get("args") or {}
                 fn = TOOLS.get(name)
                 try:
-                    if name == "show_bot_feature":
+                    if name in GRAPHIC_TOOLS:
+                        from ai_graphics import formation_graphic, squad_twins_graphic
+                        if name == "make_formation_graphic":
+                            guild = self.bot.get_guild(int(guild_id)) if guild_id else None
+                            screen = await formation_graphic(guild, club["name"], str(args.get("formation", "")),
+                                                             [str(p) for p in args.get("placements") or []])
+                        else:
+                            screen = await squad_twins_graphic(club["name"])
+                        if not isinstance(screen, str):
+                            return 200, FeatureReply("/lineup builder" if name == "make_formation_graphic"
+                                                     else "/playertwin", screen)
+                        result = {"error": screen}
+                    elif name == "show_bot_feature":
                         feature = args.get("feature")
                         command = FEATURE_COMMANDS.get(feature)
                         if guild_id and command and command in catalogue:
@@ -615,7 +664,12 @@ class ChatCog(commands.Cog):
             prompt = re.sub(rf"<@!?{user.id}>", lambda _: label, prompt)
 
         if not prompt:
-            await message.reply("👋 Ask me something - e.g. `@me what are my passing stats this month?`")
+            await message.reply("👋 Ask me something - e.g. `@me what are my passing stats this month?`",
+                                mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            return
+        reason = self.allowed(message.author.id)
+        if reason:
+            await message.reply(reason, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
             return
 
         async with message.channel.typing():

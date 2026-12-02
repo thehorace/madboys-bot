@@ -211,9 +211,8 @@ def _assign(samples, now):
         r['reassigned']=selected[0]!=min(r['scores'],key=r['scores'].get)
     return results
 
-def analyse(name):
-    if not name:
-        return 'Link your EA player through Setup first, or choose a player with `/playertwin`.'
+def _cached_results():
+    """(results for everyone active, names with any saved game). Same cache analyse() uses."""
     import db
     with _cache_lock:
         with connect() as conn:
@@ -231,10 +230,18 @@ def analyse(name):
             _cache.move_to_end(key)
             while len(_cache)>4:
                 _cache.popitem(last=False)
-        result=cached[1].get(name.casefold())
+        return cached[1], cached[2]
+
+
+def analyse(name):
+    if not name:
+        return 'Link your EA player through Setup first, or choose a player with `/playertwin`.'
+    results, known = _cached_results()
+    with _cache_lock:
+        result=results.get(name.casefold())
         if result is None:
             result=('No recorded match in the last 30 days. Your saved history is still available in Stats.'
-                    if name.casefold() in cached[2] else f'No saved matches for **{discord.utils.escape_markdown(name[:80])}** yet.')
+                    if name.casefold() in known else f'No saved matches for **{discord.utils.escape_markdown(name[:80])}** yet.')
         return copy.deepcopy(result)
 
 
@@ -283,4 +290,48 @@ def render_card(result):
     draw.text((50,575),footer,font=font(21),fill=(180,192,211))
     output=io.BytesIO()
     image.save(output,format='PNG')
+    return output.getvalue()
+
+
+ROLE_ORDER = {'GK': 0, 'DEF': 1, 'MID': 2, 'FWD': 3}
+
+
+def squad_twins():
+    """Every active player's unique twin, keepers first, then defence, midfield, attack."""
+    results, _ = _cached_results()
+    twins = [copy.deepcopy(r) for r in results.values() if isinstance(r, dict) and r.get('assignment')]
+    return sorted(twins, key=lambda r: (ROLE_ORDER[r['role']], -r['games'], r['name'].casefold()))
+
+
+@timed('Squad twin card', slow=.5)
+def render_squad_card(twins, title='SQUAD PLAYER TWINS'):
+    """One shareable card with everyone's twin, grouped by role."""
+    rows = len(twins) + len({t['role'] for t in twins})
+    height = 170 + rows * 58 + 60
+    image = Image.new('RGB', (1200, height), (14, 23, 43))
+    draw = ImageDraw.Draw(image)
+    gold, muted, text = (255, 204, 95), (180, 192, 211), (245, 246, 250)
+    draw.rectangle((0, 0, 1200, 8), fill=gold)
+    draw.text((50, 35), title, font=font(34, True), fill=gold)
+    draw.text((50, 88), 'One unique real-life style twin each, from saved EA games across both clubs',
+              font=font(22), fill=muted)
+    y, role = 150, None
+    for t in twins:
+        if t['role'] != role:
+            role = t['role']
+            draw.text((50, y + 12), LABELS[role].upper() + 'S', font=font(22, True), fill=gold)
+            y += 58
+        best = t['matches'][0]
+        draw.rounded_rectangle((40, y, 1160, y + 50), radius=12, fill=(27, 41, 72))
+        name, f = _fit(draw, t['name'], 360, 28)
+        draw.text((62, y + 9), name, font=f, fill=text)
+        twin, f = _fit(draw, best[0], 380, 28)
+        draw.text((440, y + 9), twin, font=f, fill=gold)
+        style, f = _fit(draw, best[1], 320, 22)
+        draw.text((840, y + 13), style, font=f, fill=muted)
+        y += 58
+    draw.text((50, height - 45), 'Play style, not ability · a fun comparison from recorded EA match stats',
+              font=font(20), fill=muted)
+    output = io.BytesIO()
+    image.save(output, format='PNG')
     return output.getvalue()
