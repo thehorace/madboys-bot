@@ -72,6 +72,26 @@ def _date(ts):
     return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
 
 
+def _ids(club_id):
+    """One club id or several -> tuple (the squad plays for both clubs)."""
+    if isinstance(club_id, (list, tuple, set)):
+        return tuple(int(c) for c in club_id)
+    return (int(club_id),)
+
+
+def _in(club_id, column="club_id"):
+    return f"{column} IN ({','.join('?' for _ in _ids(club_id))})"
+
+
+def _club_names(club_id):
+    from clubs import monitored_clubs
+    try:
+        names = {c["club_id"]: c["name"] for c in monitored_clubs()}
+    except Exception:
+        names = {}
+    return {cid: names.get(cid, str(cid)) for cid in _ids(club_id)}
+
+
 def _resolve_player(club_id, name):
     """Find the stored EA name that best matches what was typed. Returns (name, candidates)."""
     name = (name or "").strip().lstrip("@").strip()
@@ -79,16 +99,16 @@ def _resolve_player(club_id, name):
         return None, []
     with connect() as conn:
         exact = conn.execute(
-            "SELECT name FROM match_players WHERE club_id=? AND name=? COLLATE NOCASE LIMIT 1",
-            (club_id, name),
+            f"SELECT name FROM match_players WHERE {_in(club_id)} AND name=? COLLATE NOCASE LIMIT 1",
+            (*_ids(club_id), name),
         ).fetchone()
         if exact:
             return exact["name"], []
         rows = conn.execute(
-            """SELECT MIN(name) AS name FROM match_players
-               WHERE club_id=? AND INSTR(LOWER(name), LOWER(?)) > 0
+            f"""SELECT MIN(name) AS name FROM match_players
+               WHERE {_in(club_id)} AND INSTR(LOWER(name), LOWER(?)) > 0
                GROUP BY name COLLATE NOCASE ORDER BY name COLLATE NOCASE LIMIT 15""",
-            (club_id, name),
+            (*_ids(club_id), name),
         ).fetchall()
     names = [r["name"] for r in rows]
     if len(names) == 1:
@@ -99,10 +119,10 @@ def _resolve_player(club_id, name):
 def tool_list_players(club_id, days=0):
     with connect() as conn:
         rows = conn.execute(
-            """SELECT mp.name, COUNT(*) AS games FROM match_players mp
-               JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
-               WHERE mp.club_id=? AND m.ts>=? GROUP BY mp.name COLLATE NOCASE ORDER BY games DESC""",
-            (club_id, _since(days)),
+            f"""SELECT MIN(mp.name) AS name, COUNT(*) AS games FROM matches m
+               CROSS JOIN match_players mp ON mp.club_id=m.club_id AND mp.match_id=m.match_id
+               WHERE {_in(club_id, "m.club_id")} AND m.ts>=? GROUP BY mp.name COLLATE NOCASE ORDER BY games DESC""",
+            (*_ids(club_id), _since(days)),
         ).fetchall()
     return {"players": [dict(r) for r in rows]}
 
@@ -114,7 +134,7 @@ def tool_player_stats(club_id, player, days=0, *, since=None):
     since = _since(days) if since is None else since
     with connect() as conn:
         t = conn.execute(
-            """SELECT COUNT(*) AS games, SUM(mp.goals) AS goals, SUM(mp.assists) AS assists,
+            f"""SELECT COUNT(*) AS games, SUM(mp.goals) AS goals, SUM(mp.assists) AS assists,
                       ROUND(AVG(mp.rating), 2) AS avg_rating, SUM(mp.motm) AS motm,
                       SUM(mp.shots) AS shots, SUM(mp.passes_made) AS passes_made,
                       SUM(mp.pass_attempts) AS pass_attempts, SUM(mp.tackles_made) AS tackles_made,
@@ -124,15 +144,15 @@ def tool_player_stats(club_id, player, days=0, *, since=None):
                       SUM(CASE WHEN m.result='D' THEN 1 ELSE 0 END) AS draws,
                       SUM(CASE WHEN m.result='L' THEN 1 ELSE 0 END) AS losses
                FROM match_players mp CROSS JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
-               WHERE mp.club_id=? AND mp.name=? COLLATE NOCASE AND m.ts>=?""",
-            (club_id, name, since),
+               WHERE {_in(club_id, "mp.club_id")} AND mp.name=? COLLATE NOCASE AND m.ts>=?""",
+            (*_ids(club_id), name, since),
         ).fetchone()
         positions = conn.execute(
-            """SELECT mp.pos, COUNT(*) AS games FROM match_players mp
+            f"""SELECT mp.pos, COUNT(*) AS games FROM match_players mp
                CROSS JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
-               WHERE mp.club_id=? AND mp.name=? COLLATE NOCASE AND m.ts>=?
+               WHERE {_in(club_id, "mp.club_id")} AND mp.name=? COLLATE NOCASE AND m.ts>=?
                GROUP BY mp.pos ORDER BY games DESC""",
-            (club_id, name, since),
+            (*_ids(club_id), name, since),
         ).fetchall()
     stats = dict(t)
     if not stats["games"]:
@@ -175,11 +195,11 @@ def tool_leaderboard(club_id, stat="goals", days=0, limit=10):
     expr = allowed.get(stat, allowed["goals"])
     with connect() as conn:
         rows = conn.execute(
-            f"""SELECT mp.name AS player, COUNT(*) AS games, ROUND({expr}, 3) AS value
-                FROM match_players mp JOIN matches m ON m.club_id=mp.club_id AND m.match_id=mp.match_id
-                WHERE mp.club_id=? AND m.ts>=? GROUP BY mp.name COLLATE NOCASE
+            f"""SELECT MIN(mp.name) AS player, COUNT(*) AS games, ROUND({expr}, 3) AS value
+                FROM matches m CROSS JOIN match_players mp ON mp.club_id=m.club_id AND mp.match_id=m.match_id
+                WHERE {_in(club_id, "m.club_id")} AND m.ts>=? GROUP BY mp.name COLLATE NOCASE
                 ORDER BY value DESC LIMIT ?""",
-            (club_id, _since(days), max(1, min(int(limit or 10), 25))),
+            (*_ids(club_id), _since(days), max(1, min(int(limit or 10), 25))),
         ).fetchall()
     return {"stat": stat if stat in allowed else "goals", "period_days": days or "all time",
             "ranking": [dict(r) for r in rows]}
@@ -188,13 +208,15 @@ def tool_leaderboard(club_id, stat="goals", days=0, limit=10):
 def tool_recent_results(club_id, limit=10, days=0):
     with connect() as conn:
         rows = conn.execute(
-            """SELECT match_id, ts, match_type, our_goals, opp_goals, opp_name, result FROM matches
-               WHERE club_id=? AND ts>=? ORDER BY ts DESC LIMIT ?""",
-            (club_id, _since(days), max(1, min(int(limit or 10), 30))),
+            f"""SELECT club_id, match_id, ts, match_type, our_goals, opp_goals, opp_name, result FROM matches
+               WHERE {_in(club_id)} AND ts>=? ORDER BY ts DESC LIMIT ?""",
+            (*_ids(club_id), _since(days), max(1, min(int(limit or 10), 30))),
         ).fetchall()
-    results = [dict(r, date=_date(r["ts"])) for r in rows]
+    clubs = _club_names(club_id)
+    results = [dict(r, date=_date(r["ts"]), club=clubs.get(r["club_id"])) for r in rows]
     for r in results:
         r.pop("ts", None)
+        r.pop("club_id", None)
     form = "".join(r["result"] for r in results)
     return {"matches": results, "form_newest_first": form,
             "wins": form.count("W"), "draws": form.count("D"), "losses": form.count("L")}
@@ -203,18 +225,20 @@ def tool_recent_results(club_id, limit=10, days=0):
 def tool_match_details(club_id, match_id=None):
     with connect() as conn:
         if match_id:
-            m = conn.execute("SELECT * FROM matches WHERE club_id=? AND match_id=?", (club_id, str(match_id))).fetchone()
+            m = conn.execute(f"SELECT * FROM matches WHERE {_in(club_id)} AND match_id=?",
+                             (*_ids(club_id), str(match_id))).fetchone()
         else:
-            m = conn.execute("SELECT * FROM matches WHERE club_id=? ORDER BY ts DESC LIMIT 1", (club_id,)).fetchone()
+            m = conn.execute(f"SELECT * FROM matches WHERE {_in(club_id)} ORDER BY ts DESC LIMIT 1",
+                             _ids(club_id)).fetchone()
         if not m:
             return {"error": "Match not found."}
         players = conn.execute(
             """SELECT name, pos, goals, assists, rating, shots, passes_made, pass_attempts,
                       tackles_made, tackle_attempts, saves, red_cards, motm
                FROM match_players WHERE club_id=? AND match_id=? ORDER BY rating DESC""",
-            (club_id, m["match_id"]),
+            (m["club_id"], m["match_id"]),
         ).fetchall()
-    return {"match_id": m["match_id"], "date": _date(m["ts"]), "type": m["match_type"],
+    return {"match_id": m["match_id"], "club": _club_names(m["club_id"]).get(m["club_id"]), "date": _date(m["ts"]), "type": m["match_type"],
             "score": f"{m['our_goals']}-{m['opp_goals']}", "opponent": m["opp_name"], "result": m["result"],
             "players": [dict(p) for p in players]}
 
@@ -222,9 +246,9 @@ def tool_match_details(club_id, match_id=None):
 def tool_head_to_head(club_id, opponent):
     with connect() as conn:
         rows = conn.execute(
-            """SELECT ts, our_goals, opp_goals, opp_name, result FROM matches
-               WHERE club_id=? AND opp_name LIKE ? COLLATE NOCASE ORDER BY ts DESC""",
-            (club_id, f"%{(opponent or '').strip()}%"),
+            f"""SELECT club_id, ts, our_goals, opp_goals, opp_name, result FROM matches
+               WHERE {_in(club_id)} AND opp_name LIKE ? COLLATE NOCASE ORDER BY ts DESC""",
+            (*_ids(club_id), f"%{(opponent or '').strip()}%"),
         ).fetchall()
     if not rows:
         return {"error": f"No matches found against '{opponent}'."}
@@ -233,7 +257,7 @@ def tool_head_to_head(club_id, opponent):
     return {"opponents_matched": names, "played": len(rows), "wins": res.count("W"),
             "draws": res.count("D"), "losses": res.count("L"),
             "goals_for": sum(r["our_goals"] for r in rows), "goals_against": sum(r["opp_goals"] for r in rows),
-            "recent": [{"date": _date(r["ts"]), "score": f"{r['our_goals']}-{r['opp_goals']}",
+            "recent": [{"date": _date(r["ts"]), "club": _club_names(club_id).get(r["club_id"]), "score": f"{r['our_goals']}-{r['opp_goals']}",
                         "opponent": r["opp_name"], "result": r["result"]} for r in rows[:10]]}
 
 
@@ -241,12 +265,12 @@ def tool_opponent_records(club_id, sort_by="toughest", days=0, min_games=1, limi
     """Every opponent we've played, aggregated and ranked."""
     with connect() as conn:
         rows = conn.execute(
-            """SELECT opp_name AS opponent, COUNT(*) AS played,
+            f"""SELECT opp_name AS opponent, COUNT(*) AS played,
                       SUM(result='W') AS wins, SUM(result='D') AS draws, SUM(result='L') AS losses,
                       SUM(our_goals) AS goals_for, SUM(opp_goals) AS goals_against, MAX(ts) AS last_ts
-               FROM matches WHERE club_id=? AND ts>=? AND opp_name IS NOT NULL
+               FROM matches WHERE {_in(club_id)} AND ts>=? AND opp_name IS NOT NULL
                GROUP BY opp_name COLLATE NOCASE HAVING COUNT(*)>=?""",
-            (club_id, _since(days), max(1, int(min_games or 1))),
+            (*_ids(club_id), _since(days), max(1, int(min_games or 1))),
         ).fetchall()
     recs = []
     for r in rows:
@@ -267,6 +291,70 @@ def tool_opponent_records(club_id, sort_by="toughest", days=0, min_games=1, limi
             "opponents_total": len(recs), "opponents": recs[:max(1, min(int(limit or 10), 25))]}
 
 
+def tool_squad_improvement(club_id, days=30, min_games=5):
+    """
+    For each regular: strengths and things to work on, compared with squad-mates who play the same
+    EA role (goalkeeper/defender/midfielder/forward) over the same period.
+    """
+    since = _since(days or 30)
+    with connect() as conn:
+        rows = conn.execute(
+            f"""SELECT MIN(mp.name) AS player, LOWER(mp.pos) AS role, COUNT(*) AS games,
+                      AVG(mp.rating) AS rating, 1.0*SUM(mp.goals)/COUNT(*) AS goals_pg,
+                      1.0*SUM(mp.assists)/COUNT(*) AS assists_pg, 1.0*SUM(mp.shots)/COUNT(*) AS shots_pg,
+                      1.0*SUM(mp.goals)/NULLIF(SUM(mp.shots),0) AS shot_conversion,
+                      1.0*SUM(mp.passes_made)/NULLIF(SUM(mp.pass_attempts),0) AS pass_accuracy,
+                      1.0*SUM(mp.tackles_made)/COUNT(*) AS tackles_pg,
+                      1.0*SUM(mp.tackles_made)/NULLIF(SUM(mp.tackle_attempts),0) AS tackle_success,
+                      1.0*SUM(mp.saves)/COUNT(*) AS saves_pg, SUM(mp.red_cards) AS red_cards
+               FROM matches m CROSS JOIN match_players mp ON mp.club_id=m.club_id AND mp.match_id=m.match_id
+               WHERE {_in(club_id, "m.club_id")} AND m.ts>=? AND mp.pos IS NOT NULL
+               GROUP BY LOWER(mp.name), LOWER(mp.pos)""",
+            (*_ids(club_id), since),
+        ).fetchall()
+    best = {}   # each player's main role only
+    for r in rows:
+        key = r["player"].casefold()
+        if key not in best or r["games"] > best[key]["games"]:
+            best[key] = dict(r)
+    players = [p for p in best.values() if p["games"] >= max(1, int(min_games or 5))]
+    metrics = {
+        "goalkeeper": ["rating", "saves_pg", "pass_accuracy"],
+        "defender": ["rating", "tackles_pg", "tackle_success", "pass_accuracy"],
+        "midfielder": ["rating", "assists_pg", "pass_accuracy", "tackles_pg", "shot_conversion"],
+        "forward": ["rating", "goals_pg", "shot_conversion", "assists_pg", "shots_pg"],
+    }
+    labels = {"rating": "match rating", "goals_pg": "goals per game", "assists_pg": "assists per game",
+              "shots_pg": "shots per game", "shot_conversion": "shot conversion", "pass_accuracy": "pass accuracy",
+              "tackles_pg": "tackles per game", "tackle_success": "tackle success", "saves_pg": "saves per game"}
+    pct = ("shot_conversion", "pass_accuracy", "tackle_success")
+
+    def fmt(k, v):
+        return f"{v:.0%}" if k in pct else f"{v:.2f}"
+    out = []
+    for p in players:
+        peers = [q for q in players if q["role"] == p["role"]]
+        diffs = []
+        for k in metrics.get(p["role"], ["rating"]):
+            vals = [q[k] for q in peers if q[k] is not None]
+            if p[k] is None or len(vals) < 2:
+                continue
+            avg = sum(vals) / len(vals)
+            if avg:
+                diffs.append((p[k] / avg - 1, k, p[k], avg))
+        diffs.sort()
+        out.append({
+            "player": p["player"], "role": p["role"], "games": p["games"], "avg_rating": round(p["rating"] or 0, 2),
+            "strengths": [f"{labels[k]} {fmt(k, v)} (role average {fmt(k, a)})"
+                          for d, k, v, a in reversed(diffs) if d > 0.05][:2],
+            "work_on": [f"{labels[k]} {fmt(k, v)} (role average {fmt(k, a)})" for d, k, v, a in diffs if d < -0.05][:2],
+            "red_cards": p["red_cards"] or 0,
+        })
+    out.sort(key=lambda r: (r["role"], -r["games"]))
+    return {"period_days": days or 30, "compared_with": "squad-mates in the same EA role over the same period",
+            "players": out, "note": "Recorded stats only: positioning, movement and decisions aren't measured."}
+
+
 TOOLS = {
     "get_opponent_records": tool_opponent_records,
     "list_players": tool_list_players,
@@ -276,20 +364,43 @@ TOOLS = {
     "get_recent_results": tool_recent_results,
     "get_match_details": tool_match_details,
     "get_head_to_head": tool_head_to_head,
+    "get_squad_improvement": tool_squad_improvement,
 }
 
+
+def lookup_clubs(club_arg, default_club_id=None):
+    """
+    Club ids a lookup covers. The squad plays for every tracked club, so by default it's all of
+    them together; a named club ('graysboys', 'MADBOYS FC') narrows it to that one.
+    """
+    from clubs import monitored_clubs
+    try:
+        clubs = monitored_clubs()
+    except Exception:   # no club list available: stay with the asker's club
+        clubs = []
+    want = (club_arg or "").strip().casefold()
+    if want and want not in ("both", "all"):
+        match = [c["club_id"] for c in clubs if want in c["name"].casefold() or c["name"].casefold() in want]
+        if match:
+            return match[:1]
+    ids = [c["club_id"] for c in clubs]
+    if default_club_id and default_club_id not in ids:
+        ids.append(default_club_id)
+    return ids
+
+_club = {"type": "STRING", "description": "Only one club: its name. Omit for all clubs together (the default)."}
 _days = {"type": "NUMBER", "description": "Only count games in the last N days (1 = today, 7 = week, 30 = month). 0 or omitted = all time."}
 TOOL_DECLARATIONS = [{"functionDeclarations": [
     {"name": "list_players", "description": "List the club's players (EA names) and games played. Use to find the right spelling of a name.",
-     "parameters": {"type": "OBJECT", "properties": {"days": _days}}},
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, "days": _days}}},
     {"name": "get_player_stats",
      "description": "One player's totals: games, W/D/L, goals, assists, avg rating, MOTM, shots, passes and pass accuracy, tackles and tackle success, saves, clean sheets, red cards, positions played.",
-     "parameters": {"type": "OBJECT", "properties": {
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, 
          "player": {"type": "STRING", "description": "EA name or part of it"}, "days": _days},
          "required": ["player"]}},
     {"name": "compare_players",
      "description": "Display a side-by-side player comparison graphic from saved games. Use this for general comparisons of two players or when requested. A successful call sends the graphic as the entire response.",
-     "parameters": {"type": "OBJECT", "properties": {
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, 
          "left": {"type": "STRING"}, "right": {"type": "STRING"}, "days": _days},
          "required": ["left", "right"]}},
     {"name": "show_bot_feature",
@@ -315,23 +426,27 @@ TOOL_DECLARATIONS = [{"functionDeclarations": [
                     "style match). Use when asked for everyone's / the whole squad's / all of our player twins. "
                     "A successful call sends the graphic as the entire response."},   # no parameters: Gemini rejects an empty OBJECT
     {"name": "get_leaderboard", "description": "Rank the squad by a stat.",
-     "parameters": {"type": "OBJECT", "properties": {
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, 
          "stat": {"type": "STRING", "enum": ["goals", "assists", "goal_contributions", "rating", "motm", "games",
                                              "shots", "passes", "pass_accuracy", "tackles", "saves"]},
          "days": _days, "limit": {"type": "INTEGER"}}}},
     {"name": "get_recent_results", "description": "The club's latest results, scores, opponents and form.",
-     "parameters": {"type": "OBJECT", "properties": {"limit": {"type": "INTEGER"}, "days": _days}}},
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, "limit": {"type": "INTEGER"}, "days": _days}}},
     {"name": "get_match_details", "description": "Full player ratings and stats for one match. Omit match_id for the most recent game.",
-     "parameters": {"type": "OBJECT", "properties": {"match_id": {"type": "STRING"}}}},
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, "match_id": {"type": "STRING"}}}},
     {"name": "get_opponent_records",
      "description": "Rank every club we've played: W/D/L, goals for/against, goal difference, points per game. Use for toughest/easiest opponents, bogey teams, who we play most, etc.",
-     "parameters": {"type": "OBJECT", "properties": {
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, 
          "sort_by": {"type": "STRING", "enum": ["toughest", "easiest", "most_played", "most_goals_conceded", "most_goals_scored"]},
          "days": _days,
          "min_games": {"type": "INTEGER", "description": "Ignore opponents played fewer times than this (e.g. 2 for repeat opponents)."},
          "limit": {"type": "INTEGER"}}}},
     {"name": "get_head_to_head", "description": "The club's record against a specific opponent club.",
-     "parameters": {"type": "OBJECT", "properties": {"opponent": {"type": "STRING"}}, "required": ["opponent"]}},
+     "parameters": {"type": "OBJECT", "properties": {"club": _club, "opponent": {"type": "STRING"}}, "required": ["opponent"]}},
+    {"name": "get_squad_improvement",
+     "description": "For every regular: strengths and things to work on, compared with squad-mates in the same role. "
+                    "Use for 'what can each of us improve', 'what should I work on', 'who needs to improve what'.",
+     "parameters": {"type": "OBJECT", "properties": {"days": _days, "club": _club}}}
 ]}]
 
 
@@ -360,6 +475,8 @@ def _system_prompt(club_name, asker, asker_ea, catalogue):
         "For ANY question about our players, results or stats, call the lookup tools and answer only from what "
         "they return - never invent or guess numbers. If a name doesn't match, use the suggestions or list_players. "
         "For a general comparison of two players, call compare_players to show one graphic instead of text. "
+        "The squad plays for every tracked club: lookups cover all clubs together unless the person names one "
+        "club (then pass it as club). "
         "For a question about a specific stat, use the lookup that provides the requested detail. "
         "Work out what the person means from their wording and answer it yourself with the lookups - even loose "
         "questions like 'who are our toughest opponents' or 'who's been carrying us'. Only point to a slash "
@@ -557,10 +674,16 @@ class ChatCog(commands.Cog):
                             return 200, FeatureReply(command, screen)
                         result = {"error": "That report is unavailable in this context. Use the registered slash commands."}
                     elif fn and club_id:
-                        key = (name, json.dumps(args, sort_keys=True))
+                        args = dict(args)
+                        ids = lookup_clubs(args.pop("club", None), club_id)
+                        target = ids[0] if len(ids) == 1 else ids
+                        key = (name, tuple(ids), json.dumps(args, sort_keys=True))
                         if key not in lookups:
-                            lookups[key] = await asyncio.to_thread(fn, club_id, **args)
+                            lookups[key] = await asyncio.to_thread(fn, target, **args)
                         result = lookups[key]
+                        if name == "compare_players" and "left" in result:
+                            label = " & ".join(_club_names(ids).values()) if len(ids) > 1 else club["name"]
+                            return 200, PlayerComparison(label, result["days"], result["left"], result["right"])
                     else:
                         result = {"error": "Lookup not available here."}
                 except Exception:
