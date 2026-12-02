@@ -497,6 +497,14 @@ def _system_prompt(club_name, asker, asker_ea, catalogue):
     )
 
 
+# Replies used when the AI itself failed. These don't count towards anyone's daily question limit.
+AI_BUSY = "Gemini is rate-limited. You can still see your saved stats with `/stats`."
+AI_REJECTED = "Gemini rejected the request. An admin can check Bot Status. Saved stats are available in `/stats`."
+AI_DOWN = "Gemini is temporarily unavailable. Saved stats are still available in `/stats`."
+AI_ERROR = "⚠️ Something went wrong talking to the AI."
+AI_FAILURES = {AI_BUSY, AI_REJECTED, AI_DOWN, AI_ERROR}
+
+
 class ChatCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -521,6 +529,14 @@ class ChatCog(commands.Cog):
         self.asked_today = {k: v for k, v in self.asked_today.items() if k[1] == day}   # forget older days
         self.asked_today[(user_id, day)] = self.asked_today.get((user_id, day), 0) + 1
         return None
+
+    def refund(self, user_id: int, now: float | None = None):
+        """Give a question back when the AI failed, so an outage doesn't use up anyone's daily limit."""
+        day = datetime.fromtimestamp(now or time.time(), tz=timezone.utc).strftime("%Y-%m-%d")
+        key = (user_id, day)
+        if self.asked_today.get(key, 0) > 0:
+            self.asked_today[key] -= 1
+        self.last_ask.pop(user_id, None)
 
     async def cog_unload(self):
         if self.session and not self.session.closed:
@@ -619,10 +635,10 @@ class ChatCog(commands.Cog):
                 self._remember(history_key, user_turn, history_text)
             return reply
         if status == 429:
-            return "Gemini is rate-limited. You can still see your saved stats with `/stats`."
+            return AI_BUSY
         if status in (400, 401, 403, 404):
-            return "Gemini rejected the request. An admin can check Bot Status. Saved stats are available in `/stats`."
-        return "Gemini is temporarily unavailable. Saved stats are still available in `/stats`."
+            return AI_REJECTED
+        return AI_DOWN
 
     async def _generate_reply(self, body, club, model, guild_id, asker_ea, catalogue, lookups):
         club_id = club["club_id"]
@@ -689,8 +705,6 @@ class ChatCog(commands.Cog):
                 except Exception:
                     log.exception("Chat tool %s failed", name)
                     result = {"error": "The stats lookup failed."}
-                if name == "compare_players" and "left" in result:
-                    return 200, PlayerComparison(club["name"], result["days"], result["left"], result["right"])
                 response = {"name": name, "response": result}
                 if call.get("id"):
                     response["id"] = call["id"]
@@ -799,7 +813,9 @@ class ChatCog(commands.Cog):
                 reply = await self._answer(message, prompt)
             except Exception:
                 log.exception("Chat request failed")
-                reply = "⚠️ Something went wrong talking to the AI."
+                reply = AI_ERROR
+        if isinstance(reply, str) and reply in AI_FAILURES:
+            self.refund(message.author.id)
 
         if isinstance(reply, PlayerComparison):
             await self._send_comparison(message, reply)

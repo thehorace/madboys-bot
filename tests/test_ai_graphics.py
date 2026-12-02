@@ -104,6 +104,16 @@ class ChatGraphicToolTests(GraphicsBase):
             self.assertIsNone(cog.allowed(1, t + 86400))
 
 
+    def test_failed_answer_gives_question_back(self):
+        cog = C.ChatCog(SimpleNamespace())
+        t = 1_800_000_000
+        with patch.object(C, "DAILY_LIMIT", 1):
+            self.assertIsNone(cog.allowed(1, t))
+            cog.refund(1, t)                                                # Gemini was down
+            self.assertIsNone(cog.allowed(1, t + 1))                        # no cooldown, limit not used
+            self.assertIn("for today", cog.allowed(1, t + 60))
+        self.assertTrue({C.AI_BUSY, C.AI_DOWN, C.AI_ERROR} <= C.AI_FAILURES)
+
 class ToolDeclarationTests(GraphicsBase):
     def test_no_empty_parameter_objects(self):
         """Gemini rejects an OBJECT with no properties, which would break every chat question."""
