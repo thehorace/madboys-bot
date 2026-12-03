@@ -56,12 +56,9 @@ HELP_SECTIONS = [
         ("/sessionprogress", "Current activity and recap timing"),
         ("/motm close", "Manager: close the open MOTM vote now"),
     ]),
-    ("🧑‍💼 Lineups & rotation", [
+    ("🧑‍💼 Lineups", [
         ("/formation show", "Current lineup on a pitch"),
         ("/lineup builder", "Manager: build & post the lineup with buttons (or 🧑‍💼 on the panel)"),
-        ("/rotation check", "Who's been stuck in one position"),
-        ("/rotation history", "Where someone has played lately"),
-        ("/rotation stats", "Games per role for each player"),
         ("/position", "Save a position per club, or correct one game with match_id"),
     ]),
     ("📡 Match tracking", [

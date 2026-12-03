@@ -54,18 +54,6 @@ class SetupNameTests(Base):
         self.assertTrue(unknown_ea_name("Alii", ["Bob"]))         # neither: probably a typo
 
 
-class RotationChannelTests(Base):
-    async def test_turning_channel_notes_off_beats_the_env_default(self):
-        from cogs.positions import K_MANAGER_CHANNEL, PositionsCog
-        cog = PositionsCog.__new__(PositionsCog)
-        with patch.dict(os.environ, {"MANAGER_CHANNEL_ID": "555"}):
-            self.assertEqual(cog.manager_channel_id("10"), 555)
-            set_setting("10", K_MANAGER_CHANNEL, "777")
-            self.assertEqual(cog.manager_channel_id("10"), 777)
-            set_setting("10", K_MANAGER_CHANNEL, "off")
-            self.assertIsNone(cog.manager_channel_id("10"))
-
-
 class TimeoutTests(Base):
     async def test_expired_menu_greys_out_its_buttons(self):
         from interaction_tracking import TrackedView

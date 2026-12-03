@@ -169,7 +169,7 @@ class RecordsMenuTests(Base):
         menu = StatsMenu(bot, SimpleNamespace(id=42), "10", ["Ali"], [])
         menu.stat = "records"
         await menu.go("leaderboard")
-        self.assertIn("Club records", menu.embed.title)
+        self.assertIn("Records", menu.embed.title)
 
 
 class PotdFairnessTests(Base):

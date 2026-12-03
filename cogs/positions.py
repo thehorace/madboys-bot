@@ -1,4 +1,4 @@
-"""Private position management and opt-in manager rotation notes.
+"""Private position management.
 
 New matches resolve automatically. Legacy prompt handlers remain available
 for deliberate corrections, but no post-match prompts are created or retried.
@@ -19,35 +19,12 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import positions as P
-from cogs.rotation import set_match_position
-from db import connect, get_setting, set_setting
+from position_history import set_match_position
+from db import connect
 from interaction_tracking import TrackedView
-from utils import resolve_name
 from cogs.position_menu import club_autocomplete
 
 log = logging.getLogger("madboys-bot.positions")
-
-K_MANAGER_CHANNEL = "manager_channel"
-K_NOTE_DMS = "rotation_dm"     # JSON list of managers who get the notes by DM
-
-
-def note_dm_list(guild_id: str) -> list[str]:
-    raw = get_setting(guild_id, K_NOTE_DMS)
-    return json.loads(raw) if raw else []
-
-
-def toggle_note_dm(guild_id: str, user_id: str) -> bool:
-    """Add/remove a manager from the rotation-note DMs. Returns True if they're now on the list."""
-    ids = note_dm_list(guild_id)
-    if user_id in ids:
-        ids.remove(user_id)
-        on = False
-    else:
-        ids.append(user_id)
-        on = True
-    set_setting(guild_id, K_NOTE_DMS, json.dumps(ids) if ids else None)
-    return on
-
 
 def get_prompt(message_id: int) -> Optional[dict]:
     with connect() as conn:
@@ -133,9 +110,6 @@ class PositionPromptView(TrackedView):
                                            allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             pass
-        cog = interaction.client.get_cog("PositionsCog")
-        if cog:
-            await cog.check_notes(interaction.guild, [uid])
 
 
 class PositionsCog(commands.Cog):
@@ -179,50 +153,6 @@ class PositionsCog(commands.Cog):
             await interaction.response.send_message(str(exc),ephemeral=True)
             return
         await interaction.response.send_message(text,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
-
-    def manager_channel_id(self, guild_id: str) -> Optional[int]:
-        cid = get_setting(guild_id, K_MANAGER_CHANNEL)
-        if cid == "off":          # turned off from the lineup builder (beats the env default too)
-            return None
-        cid = cid or os.getenv("MANAGER_CHANNEL_ID")
-        return int(cid) if cid and cid.isdigit() else None
-
-    async def check_notes(self, guild: Optional[discord.Guild], discord_ids: list[str]):
-        """Privately tell the managers about anyone who's just hit a streak in one area."""
-        if guild is None:
-            return
-        gid = str(guild.id)
-        cid = self.manager_channel_id(gid)
-        dms = note_dm_list(gid)
-        if not cid and not dms:
-            return   # nobody has asked for notes
-        from cogs.lineup import get_prefs
-        lines = []
-        for did in discord_ids:
-            note = P.rotation_note(gid, did, get_prefs(gid, did))
-            if not note:
-                continue
-            key, text = note
-            setting_key = f"rotnote:{club_id()}:{did}"
-            if get_setting(gid, setting_key) == key:
-                continue  # already told the managers about this streak
-            set_setting(gid, setting_key, key)
-            lines.append(f"• **{await resolve_name(guild, did)}** — {text}")
-        if not lines:
-            return
-        text = (f"🔄 **Rotation notes — {club_name()}**\n" + "\n".join(lines))[:1900]
-        for uid in dms:   # private DMs to the managers who opted in
-            try:
-                user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
-                await user.send(text, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                log.warning(f"Couldn't DM rotation notes to {uid} (DMs closed?)")
-        if cid:
-            try:
-                ch = self.bot.get_channel(cid) or await self.bot.fetch_channel(cid)
-                await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                log.warning("Couldn't post rotation notes")
 
 
 async def setup(bot: commands.Bot):

@@ -10,7 +10,8 @@ import potd
 import progress
 import match_data as md
 from clubs import monitored_clubs, club_scope
-from cogs import session_reports as R, rotation
+from cogs import session_reports as R
+import position_history as rotation
 from tests import test_session_reports as fixtures
 
 

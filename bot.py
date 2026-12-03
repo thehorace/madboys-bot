@@ -21,7 +21,6 @@ log = logging.getLogger("madboys-bot")
 # Order matters only in that every cog expects bot.ea to exist (set in setup_hook).
 COGS = [
     "cogs.link",
-    "cogs.rotation",
     "cogs.stats",
     "cogs.lineup",
     "cogs.sessions",

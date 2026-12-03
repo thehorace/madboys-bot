@@ -8,7 +8,7 @@ player's exact position (LB vs CB...) for the matches that follow.
 
   /builds   (alias /prefer)        - Tick the positions you have a build for
   /lineup builder                  - Manager: the button-based lineup builder
-  /lineup suggest                  - Manager: auto-fill (session RSVPs, builds, rotation)
+  /lineup suggest                  - Manager: auto-fill (session RSVPs, builds)
   /lineup assign <slot> <player>   - Manager: put a player in a slot
   /lineup clear [slot]             - Manager: empty one slot, or the whole lineup
   /lineup post   (alias confirm)   - Manager: post the lineup to this channel
@@ -20,10 +20,7 @@ How suggestions work:
     (so late arrivals are picked up automatically). Nobody around -> everyone with builds.
   - A player only goes in a slot they have a build for. In session mode,
     RSVP'd players without a matching build can still fill leftover gaps.
-  - Rotation follows the manager's policy: 3 areas (Defence / Midfield / Front 3).
-    Players stay settled in the spot they played last time, unless they've been
-    in the same AREA for ROTATION_THRESHOLD+ games — then they're moved to another
-    area they have a build for (ST -> RW doesn't count as rotating; front 3 -> mids does).
+  - Players stay settled in the spot they played last time.
     No moving for the sake of it. Solved optimally (Hungarian algorithm), not first-come.
 """
 
@@ -37,8 +34,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.rotation import broad_role, current_streak, get_all_recent, is_exact, strip_number
-from config import CLUB_COLOUR, ROTATION_THRESHOLD
+from position_history import get_all_recent, is_exact, strip_number
+from config import CLUB_COLOUR
 from db import connect, now_iso
 from interaction_tracking import TrackedView, failed
 from pitch import render_lineup
@@ -63,7 +60,6 @@ SLOT_ALIASES = {"RAM": ["CAM", "RM"], "LAM": ["CAM", "LM"]}
 # assignment costs
 COST_PREF = 10
 COST_SETTLED_BONUS = 3   # keep someone in the spot they played last time (no moving for the sake of it)
-COST_STUCK = 30          # ...unless they've been in that AREA for ROTATION_THRESHOLD+ games
 COST_NO_PREF = 200      # only allowed in session mode (RSVP'd, no matching preference)
 COST_EMPTY = 1000       # leaving the slot empty
 COST_FORBIDDEN = 10**6
@@ -218,12 +214,9 @@ def suggest_lineup(slots: list[str], prefs: dict[str, list[str]], recent: dict[s
             c = COST_NO_PREF
         else:
             return COST_FORBIDDEN
-        base, area = strip_number(slot), broad_role(slot)
+        base = strip_number(slot)
         hist = recent.get(pid, [])
-        streak_area, run = current_streak(hist)
-        if run >= ROTATION_THRESHOLD and streak_area == area and area != "GK":
-            c += COST_STUCK                      # been in this area too long -> try them elsewhere
-        elif hist and is_exact(hist[0]) and strip_number(hist[0]) == base:
+        if hist and is_exact(hist[0]) and strip_number(hist[0]) == base:
             c -= COST_SETTLED_BONUS              # otherwise, stability: keep them where they were
         return c
 
@@ -427,7 +420,7 @@ async def open_manager_builds(interaction: discord.Interaction, player: Optional
 def builds_prompt(guild_id: str, user_id: str) -> str:
     current = get_prefs(guild_id, user_id)
     msg = ("🛠️ **My builds** — tick every position you've got a build for (or can play well).\n"
-           "The lineup suggestions only put you in these spots, and the rotation notes use them to suggest swaps.")
+           "The lineup suggestions only put you in these spots.")
     if current:
         msg += f"\nCurrent: **{', '.join(current)}**"
     return msg
@@ -443,7 +436,7 @@ class LineupBuilder(TrackedView):
       row 1  ▾ Slot to change            (shows who's in each slot)
       row 2  ▾ Who plays there           (session sign-ups, or linked players)
       row 3  [✨ Auto-suggest] [🧹 Clear] [📢 Post lineup]
-      row 4  [📩 DM me rotation notes] [📝 Also post notes in this channel]
+      row 4  [🛠️ Set players' builds]
     """
 
     def __init__(self, bot: commands.Bot, guild: discord.Guild, user: discord.abc.User):
@@ -539,21 +532,6 @@ class LineupBuilder(TrackedView):
             b.callback = cb
             self.add_item(b)
 
-        import os
-        from cogs.positions import K_MANAGER_CHANNEL, note_dm_list
-        from db import get_setting
-        dm_on = str(self.user.id) in note_dm_list(self.gid)
-        db_ = discord.ui.Button(label="Rotation notes: DMing you ✓" if dm_on else "DM me rotation notes",
-                                emoji="📩", row=4,
-                                style=discord.ButtonStyle.success if dm_on else discord.ButtonStyle.secondary)
-        db_.callback = self._notes_dm
-        self.add_item(db_)
-        setting = get_setting(self.gid, K_MANAGER_CHANNEL)
-        here = setting != "off" and bool(setting or os.getenv("MANAGER_CHANNEL_ID"))
-        nb = discord.ui.Button(label="Notes post in a channel ✓ (tap to stop)" if here else "Also post notes in this channel",
-                               emoji="📝", style=discord.ButtonStyle.secondary, row=4)
-        nb.callback = self._notes_here
-        self.add_item(nb)
         bb = discord.ui.Button(label="Set players' builds", emoji="🛠️", style=discord.ButtonStyle.secondary, row=4)
         bb.callback = self._builds
         self.add_item(bb)
@@ -606,7 +584,7 @@ class LineupBuilder(TrackedView):
         bench = [d for d in (pool or []) if d not in result.values()]
         note = "✨ Suggested from " + ("everyone who's here (✅ signed up, 🎧 in voice, 🎮 played tonight)"
                                       if pool is not None else "everyone with builds set") + \
-               ", spreading positions around."
+               "."
         if bench:
             note += f" Bench: {', '.join([await resolve_name(self.guild, b) for b in bench])}."
         await self._update(interaction, note)
@@ -632,37 +610,6 @@ class LineupBuilder(TrackedView):
     async def _builds(self, interaction: discord.Interaction):
         # opens a second private menu; the builder stays as it is (✨ Auto-suggest picks up the changes)
         await open_manager_builds(interaction)
-
-    async def _notes_dm(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        from cogs.positions import toggle_note_dm
-        on = toggle_note_dm(self.gid, str(interaction.user.id))
-        if on:
-            try:   # check DMs actually reach them
-                await interaction.user.send(f"📩 You'll get the {club_name()} rotation notes here — a quick heads-up "
-                                            f"when someone's been in the same area (Defence / Midfield / Front 3) "
-                                            f"for {ROTATION_THRESHOLD} games.")
-                note = "📩 Rotation notes will be DM'd to you."
-            except discord.HTTPException:
-                note = ("📩 Turned on, but I couldn't DM you — allow DMs from server members "
-                        "(Server → Privacy Settings) so the notes can reach you.")
-        else:
-            note = "📩 Stopped DMing you rotation notes."
-        await self._update(interaction, note)
-
-    async def _notes_here(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        from cogs.positions import K_MANAGER_CHANNEL
-        from db import get_setting, set_setting
-        import os
-        current = get_setting(self.gid, K_MANAGER_CHANNEL)
-        if current != "off" and (current or os.getenv("MANAGER_CHANNEL_ID")):   # already on: turn it off
-            set_setting(self.gid, K_MANAGER_CHANNEL, "off")
-            await self._update(interaction, "📝 Stopped posting rotation notes in a channel (DMs still work).")
-            return
-        set_setting(self.gid, K_MANAGER_CHANNEL, str(interaction.channel_id))
-        await self._update(interaction, f"📝 Rotation notes will be posted in <#{interaction.channel_id}> "
-                                        f"(keep this a managers-only channel). Tap again to stop.")
 
 
 @club_scoped
@@ -750,7 +697,7 @@ class LineupCog(commands.Cog):
     async def lineup_builder(self, interaction: discord.Interaction):
         await open_builder(self.bot, interaction)
 
-    @lineup_group.command(name="suggest", description="Manager: auto-fill the lineup (session RSVPs, builds, rotation)")
+    @lineup_group.command(name="suggest", description="Manager: auto-fill the lineup (session RSVPs, builds)")
     @club_scoped
     async def lineup_suggest(self, interaction: discord.Interaction):
         if not is_manager(interaction.user):
@@ -769,7 +716,7 @@ class LineupCog(commands.Cog):
         bench = [did for did in (pool or []) if did not in result.values()]
         embed, png = await lineup_message(
             interaction.guild, formation, result, f"📋 {club_name()} — Suggested Lineup ({formation})",
-            f"{filled}/{len(result)} filled from {source} • rotation-aware • /lineup post to send it")
+            f"{filled}/{len(result)} filled from {source} • /lineup post to send it")
         if bench:
             bench_names = [await resolve_name(interaction.guild, b) for b in bench]
             embed.add_field(name="Bench", value=", ".join(bench_names)[:1024], inline=False)

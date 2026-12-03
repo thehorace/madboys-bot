@@ -1,0 +1,150 @@
+"""Partnerships and records across both clubs, the form lookup, the AI session summary,
+and the rotation feature being gone."""
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import insights as I
+import records as R
+import session_story
+from clubs import monitored_clubs
+from cogs import chat as C
+from config import CLUB_ID
+from db import get_setting
+from tests.test_squad_features import Base
+
+
+class BothClubsBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.other = next(c["club_id"] for c in monitored_clubs() if c["club_id"] != CLUB_ID)
+        self.now = int(time.time())
+
+
+class CombinedPartnershipTests(BothClubsBase):
+    async def test_pairs_add_up_games_from_both_clubs(self):
+        for i in range(2):
+            self.game(self.now - (i + 1) * 3600, "W", [("Ali", {}), ("Zak", {})])
+            self.game(self.now - (i + 10) * 3600, "W", [("ali", {}), ("Zak", {})], club=self.other)
+        self.assertEqual(I.best_partnerships(CLUB_ID), [])          # 2 games in one club: below the minimum
+        rows = I.best_partnerships()                                  # 4 across both: ranked
+        self.assertEqual((rows[0]["a"].casefold(), rows[0]["b"], rows[0]["games"]), ("ali", "Zak", 4))
+        embed = I.build_partnerships()
+        self.assertIn("&", embed.title)                               # names both clubs
+        self.assertEqual(I.partners_of("ALI")[0]["games"], 4)
+
+
+class CombinedRecordTests(BothClubsBase):
+    async def test_records_cover_both_clubs(self):
+        self.game(self.now - 7200, "W", [("Ali", {"g": 1})], gf=2, ga=1)
+        self.game(self.now - 3600, "W", [("Zak", {"g": 5})], gf=7, ga=0, club=self.other, opp="Minnows")
+        ids = [c["club_id"] for c in monitored_clubs()]
+        rec = R.compute(ids)
+        self.assertEqual(rec["games"], 2)
+        self.assertEqual(rec["team"]["biggest_win"]["opp"], "Minnows")
+        self.assertEqual(rec["player_game"]["goals"]["name"], "Zak")
+        self.assertEqual(rec["team"]["win"]["length"], 2)            # the streak runs across both clubs
+        self.assertEqual(R.compute(CLUB_ID)["games"], 1)              # one club still works
+
+    async def test_one_record_post_for_both_clubs(self):
+        from cogs.matchday import MatchdayCog
+        cog = object.__new__(MatchdayCog)
+        cog.posting_enabled = lambda gid: True
+        cog.channel_id_for = lambda gid: 5
+        channel = SimpleNamespace(send=AsyncMock())
+        cog._channel = AsyncMock(return_value=channel)
+        guild = SimpleNamespace(id=10)
+        with patch("records.broken_by", return_value=(["🏆 Biggest win ever"], None)) as broken:
+            await cog._announce_records([
+                ({"club_id": CLUB_ID, "name": "A"}, guild, [SimpleNamespace(match_id="m1", club_id=CLUB_ID)]),
+                ({"club_id": self.other, "name": "B"}, guild, [SimpleNamespace(match_id="m2", club_id=self.other)]),
+            ])
+        self.assertEqual(broken.call_count, 1)
+        self.assertEqual(broken.call_args.args[1], {"m1", "m2"})
+        self.assertEqual(channel.send.await_count, 1)
+
+
+class FormTests(BothClubsBase):
+    async def test_recent_games_against_usual_level(self):
+        for i in range(10):                     # older games: 6.5
+            self.game(self.now - (20 + i) * 3600, "L", [("Hot", {"r": 6.5}), ("Cold", {"r": 8.0})])
+        for i in range(5):                      # last 5, half in each club: Hot 9.0, Cold 6.0
+            self.game(self.now - (i + 1) * 3600, "W", [("Hot", {"r": 9.0}), ("Cold", {"r": 6.0})],
+                      club=self.other if i % 2 else CLUB_ID)
+        ids = C.lookup_clubs(None, CLUB_ID)
+        out = C.tool_form(ids)
+        self.assertEqual([p["player"] for p in out["players"]], ["Hot", "Cold"])
+        hot = out["players"][0]
+        self.assertEqual(hot["last_games"]["avg_rating"], 9.0)
+        self.assertGreater(hot["rating_change"], 0)
+        self.assertLess(out["players"][1]["rating_change"], 0)
+        self.assertEqual(len(C.tool_form(ids, "hot")["players"]), 1)
+        self.assertIn("error", C.tool_form(ids, "Nobody"))
+        self.assertIn("get_form", C.TOOLS)
+
+
+class SessionStoryTests(BothClubsBase):
+    def record(self):
+        players = [{"name": "Fauz", "club_id": CLUB_ID, "games": 2, "goals": 3, "assists": 1, "rating": 8.0,
+                    "motm": 1, "tackles": 2, "saves": 0, "passes": 40, "attempts": 50, "discord_ids": []},
+                   {"name": "fauz", "club_id": self.other, "games": 1, "goals": 0, "assists": 0, "rating": 6.5,
+                    "motm": 0, "tackles": 1, "saves": 0, "passes": 10, "attempts": 20, "discord_ids": []}]
+        return {"session_id": 7, "players": json.dumps(players)}
+
+    async def test_facts_only_contain_tonights_numbers(self):
+        rows = [{"club_id": CLUB_ID, "our_goals": 3, "opp_goals": 1, "opp_name": "Rivals", "result": "W"},
+                {"club_id": self.other, "our_goals": 0, "opp_goals": 2, "opp_name": "Bad FC", "result": "L"}]
+        text = session_story.facts(self.record(), rows, {CLUB_ID: "MADBOYS FC", self.other: "GRAYSBOYS"}, "Fauz")
+        self.assertIn("Games: 2 (W1 D0 L1)", text)
+        self.assertIn("GRAYSBOYS 0-2 Bad FC (L)", text)
+        self.assertIn("- Fauz: 3 games, 3G 1A, rating 7.5", text)   # both clubs merged into one person
+        self.assertIn("Player of the Day (already announced): Fauz", text)
+        self.assertIsNone(session_story.facts(self.record(), [], {}))
+
+    async def test_posts_once_and_skips_when_ai_is_down(self):
+        from cogs.session_reports import SessionReportsCog
+        chat = SimpleNamespace(write_text=AsyncMock(return_value="Big night lads."))
+        cog = object.__new__(SessionReportsCog)
+        cog.bot = SimpleNamespace(get_cog=lambda name: chat if name == "ChatCog" else None)
+        channel = SimpleNamespace(send=AsyncMock())
+        guild = SimpleNamespace(id=10)
+        row = {"club_id": CLUB_ID, "our_goals": 1, "opp_goals": 0, "opp_name": "X", "result": "W"}
+        with patch("cogs.session_reports.session_matches", return_value=[row]):
+            await cog.post_ai_summary(guild, channel, self.record())
+            await cog.post_ai_summary(guild, channel, self.record())      # second time: already done
+        self.assertEqual(chat.write_text.await_count, 1)
+        self.assertEqual(channel.send.await_args.kwargs["embed"].description, "Big night lads.")
+        self.assertEqual(get_setting("10", "aisummary:7"), "1")
+
+        chat.write_text = AsyncMock(return_value=None)                    # AI unavailable: nothing posted
+        channel.send.reset_mock()
+        with patch("cogs.session_reports.session_matches", return_value=[row]):
+            await cog.post_ai_summary(guild, channel, {**self.record(), "session_id": 8})
+        channel.send.assert_not_awaited()
+
+    async def test_write_text_falls_back_and_needs_a_key(self):
+        cog = C.ChatCog(SimpleNamespace())
+        ok = {"candidates": [{"content": {"parts": [{"text": "Hello"}]}}]}
+        cog._call_gemini = AsyncMock(side_effect=[(503, None), (200, ok)])
+        with patch.object(C, "GEMINI_API_KEY", "k"), patch.object(C, "GEMINI_FALLBACK_MODEL", "other"):
+            self.assertEqual(await cog.write_text("i", "t"), "Hello")
+        with patch.object(C, "GEMINI_API_KEY", ""):
+            self.assertIsNone(await cog.write_text("i", "t"))
+
+
+class RotationRemovedTests(Base):
+    async def test_no_rotation_commands_or_notes(self):
+        import importlib.util
+        import bot
+        self.assertNotIn("cogs.rotation", bot.COGS)
+        self.assertIsNone(importlib.util.find_spec("cogs.rotation"))
+        from cogs import positions as P, lineup as L
+        self.assertFalse(hasattr(P.PositionsCog, "check_notes"))
+        self.assertFalse(hasattr(L.LineupBuilder, "_notes_dm"))
+
+    async def test_lineup_keeps_people_settled_without_rotation_moves(self):
+        from cogs.lineup import suggest_lineup
+        prefs = {"a": ["CB", "CM"], "b": ["CB", "CM"]}
+        recent = {"a": ["CB"] * 6, "b": ["CM"] * 6}          # long runs no longer force a swap
+        self.assertEqual(suggest_lineup(["CB1", "CM1"], prefs, recent), {"CB1": "a", "CM1": "b"})

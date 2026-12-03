@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import clubs
 import db
 from cogs.clubs import toggle_club
-from cogs.rotation import log_positions
+from position_history import log_positions
 import tests.test_multi_club as TMC
 
 

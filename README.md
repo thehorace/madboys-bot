@@ -1,7 +1,7 @@
 # MADBOYS FC Pro Clubs Bot
 
 Discord bot for the MADBOYS FC EA FC 27 Pro Clubs squad: automatic match
-results, stats, lineups, rotation tracking and session sign-ups.
+results, stats, lineups and session sign-ups.
 
 ## What it does
 
@@ -13,7 +13,7 @@ looks up is posted straight away. Each new match is:
 
 - saved permanently (so `/form`, `/h2h`, `/recap` work beyond EA's short history)
 - posted as one compact match result with score, scorers, assists, EA MOTM and rematch details
-- used to log each linked player's role for `/rotation`
+- used to log each linked player's position for lineups and stats
 - includes a persistent **Full match stats** button for a private result card and ratings, alongside opponent scouting
 - includes **EA’s MOTM** on the result card; automatic squad voting and winner announcements are retired to reduce channel spam
 - checked for career milestones, grouped into a non-pinging card per match with one line per player; toggle goals, assists and appearances under **Admin → Settings → Match tracker**
@@ -28,7 +28,7 @@ so results appear about 1–3 minutes after full time. There is no live score fe
 Optional: set `ENABLE_PRESENCE=1` (after turning on **Presence Intent** in the
 Discord Developer Portal) so "Playing EA SPORTS FC" statuses also count.
 
-## Exact positions, builds and rotation
+## Exact positions and builds
 
 EA's match data only says goalkeeper / defender / midfielder / forward, so the
 bot works out exact spots (LB vs CB vs RB...) itself:
@@ -39,7 +39,7 @@ bot works out exact spots (LB vs CB vs RB...) itself:
    and tick their positions (or `/builds player:@someone`).
 2. **A manager taps 🧑‍💼 Manager** on the panel: pick a formation, ✨ Auto-suggest
    (uses everyone who's actually around — ✅ signed up, 🎧 in voice, 🎮 played in
-   the last 2 hours — plus everyone's builds and the rotation policy below),
+   the last 2 hours — plus everyone's builds; players stay settled where they played last),
    swap anyone with two taps, then 📢 Post lineup. That
    lineup is a plan; it does not certify where someone actually played.
    **Late arrivals are automatic:** a squad member who joins voice around session
@@ -50,15 +50,6 @@ bot works out exact spots (LB vs CB vs RB...) itself:
    EA's broad role. Without a usable value, the exact position is **Unknown**.
    No post-match position prompt is sent. Open `/position` or **My stats → Change
    position** to save a default, or correct one recorded game.
-4. **Rotation policy (set by the manager):** the pitch is split into 3 areas —
-   **Defence, Midfield, Front 3**. ST → RW is still the front 3, so it's not a
-   rotation; front 3 → mids is. Someone is "due a rotation" after **3 games in a
-   row in the same area** (keepers excluded). Auto-suggest keeps everyone else
-   settled where they played last — no moving for the sake of it.
-5. **Rotation notes** are private: managers tap "📩 DM me rotation notes" in the
-   🧑‍💼 Manager menu and get a DM like *"Ali — Defence 3 games in a row (CB, LB, LB)
-   — has builds for CM → could try Midfield next"*, once per streak. They can also
-   be posted in a managers-only channel. Players aren't nagged.
 
 ## Buttons instead of commands
 
@@ -82,7 +73,6 @@ Not everyone likes typing slash commands, so there's a menu too:
 | **Setup** | `/link me` (connect your EA name — do this first) `/builds` (positions you have builds for) `/position` (saved position per club, or one-match correction) |
 | **Sessions** | `/session create` (who's on tonight? ✅/🤔/❌ buttons + 30-min reminder) `/session list` `/session cancel` |
 | **Lineups** | `/lineup builder` (button builder) `/lineup suggest` `/lineup assign` `/lineup clear` `/lineup post` `/formation set` `/formation show` |
-| **Rotation** | `/rotation check` `/rotation history` `/rotation stats` |
 | **Tracker** | `/matchday start` `/matchday stop` `/matchday status` `/matchday check` |
 | **MOTM** | `/motm table` `/motm close` |
 | **Menus** | `/stats` (button menu) `/panel` (pinned button panel) |
@@ -246,7 +236,7 @@ stats survive restarts and remain tied to the EA links at session completion.
 
 **Session Progress** distinguishes an open session waiting for EA from a finished session whose recap delivery is pending, names clubs with incomplete checks, and shows the next delivery retry. Late games discovered within 24 hours are folded into their original session when their game timestamps fit its inactivity window, before a follow-up session is created. Existing recap and Player of the Day messages are edited without pings; previous snapshots remain in `session_revision_audit`. Games from each club remain separate in the underlying statistics. Delivered personal DMs are not replayed.
 
-Rotation uses confirmed exact positions or EA broad roles. A saved default alone is not evidence for rotation flags or lineup stability bonuses. Position stats distinguish confirmed, inferred and unknown entries.
+A saved default alone is not evidence for lineup stability bonuses. Position stats distinguish confirmed, inferred and unknown entries.
 
 Reconciliation skips unchanged match data, and match images render only when opened. Bot status includes bounded timings for reconciliation and recap delivery alongside EA/database work. Startup adds the audit table and settings without replacing history or changing the 90-minute default.
 
@@ -411,9 +401,9 @@ fonts.py          bundled fonts (assets/fonts) so images look the same on Railwa
 cogs/matchday.py  always-on tracker, milestones, weekly recap, /recap
 cogs/stats.py     stats commands
 cogs/lineup.py    formations, prefs, lineup suggest (Hungarian assignment)
-cogs/rotation.py  rotation history + checks
-positions.py      exact-position logic (posted lineups, carry-over, rotation notes)
-cogs/positions.py private position controls, legacy corrections, manager rotation notes
+position_history.py where each linked player has played, game by game
+positions.py      exact-position logic (posted lineups, carry-over)
+cogs/positions.py private position controls, legacy corrections
 cogs/sessions.py  session sign-ups + reminders
 cogs/link.py      Discord <-> EA name links
 cogs/motm.py      historical squad vote records and quiet legacy-message closure

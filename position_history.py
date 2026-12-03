@@ -1,32 +1,16 @@
 """
-Rotation tracker (single club: MADBOYS FC).
+Where each linked player has played, game by game (stored in the rotation_log table).
 
-Commands:
-  /rotation check    - Flag players stuck in the same role too long
-  /rotation history  - Recent position history for a player
-  /rotation stats    - Games per position for each player
-
-History comes from tracked matches. Exact EA/player-confirmed slots are verified;
-saved defaults are labelled inference. Rotation uses an inferred row's EA broad
-role when available, and Unknown otherwise. A saved default alone is not proof.
+Lineup suggestions, exact-position corrections, formation graphics and session
+reports read from here. Exact EA/player-confirmed slots are verified; saved
+defaults are labelled inference, and a saved default alone is not proof.
 """
 
-from clubs import club_name, club_scoped
-import logging
 from collections import defaultdict
-from datetime import datetime, timezone
 from typing import Optional
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-
-from config import CLUB_COLOUR, ROTATION_THRESHOLD
 from db import connect, now_iso
-from utils import clip, resolve_name
 from position_types import EXACT_ROLES
-
-log = logging.getLogger("madboys-bot.rotation")
 
 _ROLE_OF = {
     "GK": "GK",
@@ -192,100 +176,3 @@ def get_position_counts(guild_id: str, club: str) -> dict[str, dict[str, int]]:
     for r in rows:
         result[r["discord_id"]][r["position"]] = r["cnt"]
     return dict(result)
-
-
-class RotationCog(commands.Cog):
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-
-    rotation_group = app_commands.Group(name="rotation", description="Rotation tracking")
-
-    @rotation_group.command(name="check", description="Flag players who've been stuck in the same role")
-    @club_scoped
-    async def rotation_check(self, interaction: discord.Interaction):
-        guild_id = str(interaction.guild_id)
-        history = get_all_recent(guild_id, club_name(), limit_per_player=10)
-        if not history:
-            await interaction.response.send_message(
-                f"No rotation history for {club_name()} yet. It fills in automatically after matches "
-                f"once players have used `/link me`.", ephemeral=True)
-            return
-
-        await interaction.response.defer()
-        flagged, healthy = [], []
-        for discord_id, positions in history.items():
-            if len(positions) < ROTATION_THRESHOLD:
-                continue
-            name = await resolve_name(interaction.guild, discord_id)
-            area, run = current_streak(positions)
-            spots = " → ".join(strip_number(p) for p in positions[:max(run, 3)][:6])
-            if run >= ROTATION_THRESHOLD and area != "GK":
-                flagged.append(f"⚠️ **{name}** — {AREA_NAMES.get(area, area)} {run} games in a row ({spots})")
-            else:
-                healthy.append(f"✅ {name} — {spots}")
-
-        embed = discord.Embed(title=f"🔄 {club_name()} — Rotation Check", colour=0xFF4444 if flagged else 0x2ECC71)
-        if flagged:
-            embed.add_field(name=f"Needs rotation ({len(flagged)})", value=clip("\n".join(flagged)), inline=False)
-        else:
-            embed.add_field(name="All good!", value="No one is stuck in the same role.", inline=False)
-        if healthy:
-            embed.add_field(name="Rotating well", value=clip("\n".join(healthy[:15])), inline=False)
-        embed.set_footer(text=f"Flags {ROTATION_THRESHOLD}+ games in a row in the same area (Defence / Midfield / "
-                              f"Front 3) • keepers aren't flagged • "
-                              f"Uses confirmed positions or EA broad roles; saved defaults alone do not count")
-        await interaction.followup.send(embed=embed)
-
-    @rotation_group.command(name="history", description="Show recent position history for a player")
-    @app_commands.describe(player="The player (leave blank for yourself)")
-    @club_scoped
-    async def rotation_history(self, interaction: discord.Interaction, player: Optional[discord.Member] = None):
-        player = player or interaction.user
-        history = get_recent_positions(str(interaction.guild_id), club_name(), str(player.id), limit=10)
-        if not history:
-            await interaction.response.send_message(
-                f"No rotation history for **{player.display_name}** yet.", ephemeral=True)
-            return
-        lines = []
-        for i, e in enumerate(history):
-            try:
-                dt = datetime.fromisoformat(e["logged_at"]).astimezone(timezone.utc)
-                when = f"<t:{int(dt.timestamp())}:d>"
-            except ValueError:
-                when = e["logged_at"][:10]
-            from positions import source_label
-            tag = '' if e.get('source')=='unknown' else f" *({source_label(e.get('source'))})*"
-            lines.append(f"`{i + 1}.` **{e['position']}** — {when}{tag}")
-        embed = discord.Embed(title=f"📋 {player.display_name} — Position History",
-                              description="\n".join(lines), colour=CLUB_COLOUR)
-        embed.set_footer(text="Most recent first")
-        await interaction.response.send_message(embed=embed)
-
-    @rotation_group.command(name="stats", description="Show how many games each player has played per role")
-    @club_scoped
-    async def rotation_stats(self, interaction: discord.Interaction):
-        counts = get_position_counts(str(interaction.guild_id), club_name())
-        confidence = confidence_counts(str(interaction.guild_id), club_name())
-        if not counts:
-            await interaction.response.send_message(f"No rotation data for {club_name()} yet.", ephemeral=True)
-            return
-        await interaction.response.defer()
-        lines = []
-        for discord_id, pos_counts in counts.items():
-            name = await resolve_name(interaction.guild, discord_id)
-            merged: dict[str, int] = defaultdict(int)
-            for p, c in pos_counts.items():
-                base = strip_number(p)
-                merged[base if is_exact(base) or base.upper()=='UNKNOWN' else f"{base}?"] += c
-            total = sum(merged.values())
-            breakdown = ", ".join(f"{p} ×{c}" for p, c in sorted(merged.items(), key=lambda x: -x[1]))
-            proof = confidence[discord_id]
-            lines.append((name.lower(), f"**{name}** ({total}): {breakdown}\n{proof['confirmed']} confirmed · {proof['inferred']} inferred · {proof['unknown']} unknown"))
-        embed = discord.Embed(title=f"📊 {club_name()} — Games per Position (All Time)",
-                              description=clip("\n".join(l for _, l in sorted(lines)), 4096), colour=CLUB_COLOUR)
-        embed.set_footer(text='Includes saved/inferred positions and Unknown • Source details are in /rotation history')
-        await interaction.followup.send(embed=embed)
-
-
-async def setup(bot: commands.Bot):
-    await bot.add_cog(RotationCog(bot))

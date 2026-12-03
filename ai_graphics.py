@@ -68,7 +68,7 @@ def plan_formation(guild, club_name: str, formation: str, placements: list[str])
     """
     from cogs.lineup import FORMATIONS, get_all_prefs, suggest_lineup
     from cogs.link import get_all_links
-    from cogs.rotation import get_all_recent, strip_number
+    from position_history import get_all_recent, strip_number
     from cogs.sessions import available_players
 
     gid = str(guild.id)

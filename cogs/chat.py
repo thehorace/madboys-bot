@@ -355,6 +355,54 @@ def tool_squad_improvement(club_id, days=30, min_games=5):
             "players": out, "note": "Recorded stats only: positioning, movement and decisions aren't measured."}
 
 
+def tool_form(club_id, player=None, last=5, days=None):
+    """
+    Who's in form: each player's last few games compared with their usual level
+    (all their games in the period). Positive change = playing above their norm.
+    """
+    last = max(2, min(int(last or 5), 15))
+    days = 90 if days is None else days   # 0 = all time
+    since = _since(days)
+    args = [*_ids(club_id), since]
+    extra = ""
+    if player:
+        extra = " AND mp.name = ? COLLATE NOCASE"
+        args.append(str(player))
+    with connect() as conn:
+        rows = conn.execute(
+            f"""SELECT mp.name, m.ts, mp.rating, mp.goals, mp.assists, m.result
+               FROM matches m CROSS JOIN match_players mp ON mp.club_id=m.club_id AND mp.match_id=m.match_id
+               WHERE {_in(club_id, "m.club_id")} AND m.ts>=?{extra}
+               ORDER BY m.ts DESC, m.match_id DESC""", args).fetchall()
+    games: dict[str, list] = {}
+    names: dict[str, str] = {}
+    for r in rows:
+        key = r["name"].casefold()
+        names.setdefault(key, r["name"])
+        games.setdefault(key, []).append(r)
+
+    def summary(gs):
+        rated = [g["rating"] for g in gs if g["rating"] is not None]
+        return {"games": len(gs), "avg_rating": round(sum(rated) / len(rated), 2) if rated else None,
+                "goal_contributions_per_game": round(sum((g["goals"] or 0) + (g["assists"] or 0) for g in gs) / len(gs), 2),
+                "wins": sum(g["result"] == "W" for g in gs)}
+    out = []
+    for key, gs in games.items():
+        if len(gs) < last + 3:   # need a usual level to compare with
+            continue
+        recent, usual = summary(gs[:last]), summary(gs)
+        change = (None if recent["avg_rating"] is None or usual["avg_rating"] is None
+                  else round(recent["avg_rating"] - usual["avg_rating"], 2))
+        out.append({"player": names[key], "last_games": recent, "usual": usual, "rating_change": change,
+                    "last_played": gs[0]["ts"]})
+    out.sort(key=lambda r: -(r["rating_change"] or 0))
+    if player and not out:
+        return {"error": f"Not enough games for {player} in that period (needs {last + 3}+)."}
+    return {"period_days": days or "all time", "recent_games_compared": last,
+            "note": "rating_change = average rating in the last games minus their usual average rating",
+            "players": out}
+
+
 TOOLS = {
     "get_opponent_records": tool_opponent_records,
     "list_players": tool_list_players,
@@ -365,6 +413,7 @@ TOOLS = {
     "get_match_details": tool_match_details,
     "get_head_to_head": tool_head_to_head,
     "get_squad_improvement": tool_squad_improvement,
+    "get_form": tool_form,
 }
 
 
@@ -446,7 +495,15 @@ TOOL_DECLARATIONS = [{"functionDeclarations": [
     {"name": "get_squad_improvement",
      "description": "For every regular: strengths and things to work on, compared with squad-mates in the same role. "
                     "Use for 'what can each of us improve', 'what should I work on', 'who needs to improve what'.",
-     "parameters": {"type": "OBJECT", "properties": {"days": _days, "club": _club}}}
+     "parameters": {"type": "OBJECT", "properties": {"days": _days, "club": _club}}},
+    {"name": "get_form",
+     "description": "Who's in form: each player's last few games compared with their usual level (rating, "
+                    "goals+assists per game, wins). Use for 'who's in form', 'who's hot', 'who's struggling', "
+                    "'am I playing well lately'. Sorted hottest first.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "player": {"type": "STRING", "description": "Optional: one player's EA name"},
+         "last": {"type": "NUMBER", "description": "How many recent games count as current form (default 5)"},
+         "days": _days, "club": _club}}}
 ]}]
 
 
@@ -572,6 +629,26 @@ class ChatCog(commands.Cog):
             return status, None
         self.api_status = f"Responding via {model}"
         return status, data
+
+    async def write_text(self, instructions: str, text: str, max_chars: int = 900) -> str | None:
+        """One plain AI write-up (no lookups), e.g. the end-of-session summary. None if the AI is unavailable."""
+        if not GEMINI_API_KEY:
+            return None
+        body = {"systemInstruction": {"parts": [{"text": instructions}]},
+                "contents": [{"role": "user", "parts": [{"text": text}]}]}
+        models = [GEMINI_MODEL] + ([GEMINI_FALLBACK_MODEL] if GEMINI_FALLBACK_MODEL not in ("", GEMINI_MODEL) else [])
+        for model in models:
+            status, data = await self._call_gemini(body, model)
+            if data is None:
+                continue
+            try:
+                parts = data["candidates"][0]["content"].get("parts", [])
+            except (KeyError, IndexError, TypeError, AttributeError):
+                continue
+            reply = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            if reply:
+                return reply[:max_chars]
+        return None
 
     def _remember(self, key, user_turn, reply):
         history = self.history.setdefault(key, deque(maxlen=HISTORY_PAIRS * 2))

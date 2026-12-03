@@ -4,7 +4,8 @@ Squad insights built from the games the tracker has saved (no EA calls, so they'
   Best partnerships  - which pairs of players win most when they're on the pitch together
   Who shows up       - sign-ups vs actually playing, from finished sessions
 
-Partnerships are per club (the current club scope). Attendance covers every club,
+Partnerships count every tracked club together by default (it's the same squad under
+two names); pass a club id to look at one club. Attendance covers every club,
 because a session is shared by everyone in the server.
 """
 
@@ -14,7 +15,7 @@ from typing import Optional
 
 import discord
 
-from clubs import club_id, club_name
+from clubs import club_id, monitored_clubs
 from config import CLUB_COLOUR
 from db import connect
 import match_data as md
@@ -28,10 +29,29 @@ ATTENDANCE_DAYS = {"30": ("Last 30 days", 30 * 86400), "90": ("Last 90 days", 90
 # --------------------------------------------------------------------------- #
 #  Best partnerships
 # --------------------------------------------------------------------------- #
-def _pair_rows(cid: int, name: Optional[str] = None) -> list[dict]:
-    """One row per pair of players who played the same game (same club), with totals."""
+def _scope(cid=None) -> tuple[list[int], str]:
+    """(club ids, label): one club if asked for, otherwise every tracked club together."""
+    if cid is not None:
+        ids = [int(cid)]
+    else:
+        try:
+            ids = [c["club_id"] for c in monitored_clubs()] or [club_id()]
+        except Exception:
+            ids = [club_id()]
+    from clubs import club_for
+    return ids, " & ".join(club_for(i)["name"] for i in ids)
+
+
+def _in(ids) -> str:
+    return ",".join("?" * len(ids))
+
+
+def _pair_rows(cid, name: Optional[str] = None) -> list[dict]:
+    """One row per pair of players who played the same game (same club), with totals.
+    `cid` is one club id or a list of them (games from all of them are added up)."""
+    ids = list(cid) if isinstance(cid, (list, tuple)) else [cid]
     if name:
-        return _pair_rows_for(cid, name)
+        return _pair_rows_for(ids, name)
     with connect() as conn:
         rows = conn.execute(f"""
             SELECT MIN(a.name) AS a, MIN(b.name) AS b, COUNT(*) AS games,
@@ -42,16 +62,16 @@ def _pair_rows(cid: int, name: Optional[str] = None) -> list[dict]:
             JOIN match_players b ON b.club_id = a.club_id AND b.match_id = a.match_id
                                  AND LOWER(a.name) < LOWER(b.name)
             JOIN matches m ON m.club_id = a.club_id AND m.match_id = a.match_id
-            WHERE a.club_id = ?
-            GROUP BY LOWER(a.name), LOWER(b.name)""", (cid,)).fetchall()
+            WHERE a.club_id IN ({_in(ids)})
+            GROUP BY LOWER(a.name), LOWER(b.name)""", ids).fetchall()
     return [dict(r) for r in rows]
 
 
-def _pair_rows_for(cid: int, name: str) -> list[dict]:
+def _pair_rows_for(ids: list[int], name: str) -> list[dict]:
     """Same rows, but only pairs that include one player ('a' is always that player).
     Starts from that player's games, so it's ~10x faster than filtering every pair."""
     with connect() as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT MIN(a.name) AS a, MIN(b.name) AS b, COUNT(*) AS games,
                    SUM(m.result='W') AS w, SUM(m.result='D') AS d, SUM(m.result='L') AS l,
                    SUM(m.our_goals) AS gf, SUM(m.opp_goals) AS ga,
@@ -60,8 +80,8 @@ def _pair_rows_for(cid: int, name: str) -> list[dict]:
             CROSS JOIN match_players b ON b.club_id = a.club_id AND b.match_id = a.match_id
                                        AND LOWER(b.name) <> LOWER(a.name)
             JOIN matches m ON m.club_id = a.club_id AND m.match_id = a.match_id
-            WHERE a.club_id = ? AND a.name = ? COLLATE NOCASE
-            GROUP BY LOWER(b.name)""", (cid, name)).fetchall()
+            WHERE a.club_id IN ({_in(ids)}) AND a.name = ? COLLATE NOCASE
+            GROUP BY LOWER(b.name)""", (*ids, name)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -75,9 +95,10 @@ def _usual_pos(csv: str) -> str:
     return md.POS_SHORT.get(top, top[:3].upper())
 
 
-def _min_games(cid: int) -> int:
+def _min_games(cid) -> int:
+    ids = list(cid) if isinstance(cid, (list, tuple)) else [cid]
     with connect() as conn:
-        games = conn.execute("SELECT COUNT(*) FROM matches WHERE club_id=?", (cid,)).fetchone()[0]
+        games = conn.execute(f"SELECT COUNT(*) FROM matches WHERE club_id IN ({_in(ids)})", ids).fetchone()[0]
     return PAIR_MIN_GAMES if games >= 40 else PAIR_MIN_GAMES_SMALL
 
 
@@ -87,18 +108,19 @@ def _rank_key(p: dict):
 
 
 def best_partnerships(cid: Optional[int] = None, limit: int = 10) -> list[dict]:
-    cid = cid or club_id()
-    need = _min_games(cid)
-    pairs = [p for p in _pair_rows(cid) if p["games"] >= need]
+    """Best pairs; every tracked club together unless one club id is given."""
+    ids, _ = _scope(cid)
+    need = _min_games(ids)
+    pairs = [p for p in _pair_rows(ids) if p["games"] >= need]
     return sorted(pairs, key=_rank_key)[:limit]
 
 
 def partners_of(name: str, cid: Optional[int] = None, limit: int = 5) -> list[dict]:
     """A player's best partners, as rows with 'partner' set to the other name."""
-    cid = cid or club_id()
-    need = _min_games(cid)
+    ids, _ = _scope(cid)
+    need = _min_games(ids)
     out = []
-    for p in _pair_rows(cid, name):
+    for p in _pair_rows(ids, name):
         if p["games"] < need:
             continue
         out.append({**p, "partner": p["b"], "partner_pos": _usual_pos(p["b_pos"])})
@@ -115,26 +137,26 @@ def _pair_line(i: int, p: dict) -> str:
 
 
 def build_partnerships(name: Optional[str] = None) -> discord.Embed | str:
-    cid = club_id()
-    need = _min_games(cid)
+    ids, label = _scope()
+    need = _min_games(ids)
     if name:
         rows = partners_of(name)
         if not rows:
-            return (f"Not enough games yet to rank **{name}**'s partnerships in {club_name()} "
+            return (f"Not enough games yet to rank **{name}**'s partnerships in {label} "
                     f"(pairs need {need}+ games together).")
         lines = []
         for i, p in enumerate(rows, 1):
             pos = f" ({p['partner_pos']})" if p["partner_pos"] else ""
             lines.append(f"`{i:>2}.` **{p['partner']}**{pos} — {round(100 * p['w'] / p['games'])}% wins · "
                          f"W{p['w']} D{p['d']} L{p['l']} in {p['games']} games")
-        embed = discord.Embed(title=f"🤝 {name}'s best partners — {club_name()}", description="\n".join(lines),
+        embed = discord.Embed(title=f"🤝 {name}'s best partners — {label}", description="\n".join(lines),
                               colour=CLUB_COLOUR)
     else:
         rows = best_partnerships()
         if not rows:
-            return (f"Not enough saved games yet for partnerships in {club_name()} "
+            return (f"Not enough saved games yet for partnerships in {label} "
                     f"(pairs need {need}+ games together).")
-        embed = discord.Embed(title=f"🤝 Best partnerships — {club_name()}",
+        embed = discord.Embed(title=f"🤝 Best partnerships — {label}",
                               description="\n".join(_pair_line(i, p) for i, p in enumerate(rows, 1))[:4000],
                               colour=CLUB_COLOUR)
     embed.set_footer(text=f"Pairs who played {need}+ games together • from every game the bot has saved")

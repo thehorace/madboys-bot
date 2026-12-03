@@ -9,7 +9,8 @@ import positions as P
 from clubs import club_scope,monitored_clubs
 from config import CLUB_ID
 from cogs.link import set_link
-from cogs import matchday,rotation
+from cogs import matchday
+import position_history as rotation
 from cogs.positions import PositionsCog
 from cogs.position_menu import PositionView
 from cogs.hub import StatsMenu

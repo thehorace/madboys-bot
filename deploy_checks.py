@@ -54,7 +54,7 @@ def _inside(path: str, folder: str) -> bool:
 
 
 CHANNEL_VARS = ("MATCHDAY_CHANNEL_ID", "SESSION_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID",
-                "MANAGER_CHANNEL_ID", "PATCHNOTES_CHANNEL_ID")
+                "PATCHNOTES_CHANNEL_ID")
 
 
 def settings_problems(guild=None, ea=None, db_path: Optional[str] = None) -> list[str]:

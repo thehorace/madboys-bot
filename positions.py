@@ -12,8 +12,7 @@ import json
 import time
 from typing import Optional
 
-from cogs.rotation import AREA_NAMES, area_of, broad_role, current_streak, get_recent_positions, is_exact, strip_number
-from config import ROTATION_THRESHOLD
+from position_history import broad_role, strip_number
 from db import connect, now_iso
 
 # EA bucket -> broad role
@@ -213,7 +212,7 @@ def last_played_club(gid,uid):
 def correct_position(gid,uid,position,match_id='last'):
     """A user correction changes only their chosen club+game, never a default."""
     from cogs.link import get_link
-    from cogs.rotation import set_match_position
+    from position_history import set_match_position
     from datetime import datetime,timezone
     position=position.upper()
     if position not in EXACT_ROLES:
@@ -249,30 +248,3 @@ def correct_position(gid,uid,position,match_id='last'):
             if pending.pop(str(uid),None) is not None:
                 conn.execute('UPDATE position_prompts SET pending=? WHERE message_id=?',(json.dumps(pending),prompt['message_id']))
     return f"Confirmed {position} for {club_name()} · {row['our_goals']}–{row['opp_goals']} vs {row['opp_name']} (match {row['match_id']})."
-
-
-# --------------------------------------------------------------------------- #
-#  Rotation notes for managers
-# --------------------------------------------------------------------------- #
-def rotation_note(guild_id: str, discord_id: str, builds: list[str]) -> Optional[tuple[str, str]]:
-    """
-    If this player has just played ROTATION_THRESHOLD+ games in a row in the same
-    AREA (Defence / Midfield / Front 3), -> (dedupe key, note). The key changes only
-    when a new streak starts, so each streak is mentioned once, not after every game.
-    """
-    entries = get_recent_positions(guild_id, club_name(), discord_id, limit=15)
-    from cogs.rotation import evidence_position
-    positions = [evidence_position(e) for e in entries]
-    area, run = current_streak(positions)
-    if not area or run < ROTATION_THRESHOLD or area == "GK":
-        return None   # keepers staying in goal is the plan, not a rotation problem
-    key = f"{area}:{entries[run - 1]['logged_at']}"   # oldest game in the streak identifies it
-    spots = ", ".join(strip_number(p) if is_exact(p) else "?" for p in positions[:run][::-1])
-    # builds in a DIFFERENT area are the real rotation options
-    elsewhere = [b for b in builds if area_of(b) not in (area, "GK")]
-    elsewhere.sort(key=lambda b: ALL_POSITIONS.index(b) if b in ALL_POSITIONS else 99)
-    if elsewhere:
-        tip = f"has builds for {', '.join(elsewhere[:3])} → could try **{AREA_NAMES[area_of(elsewhere[0])]}** next"
-    else:
-        tip = f"only has {AREA_NAMES.get(area, area).lower()} builds set (they can add more under 🛠️ My builds)"
-    return key, f"**{AREA_NAMES.get(area, area)}** {run} games in a row ({spots}) — {tip}"

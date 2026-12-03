@@ -1,7 +1,7 @@
 """
 /partners [player]   - best partnerships (or one player's best partners), for your club
 /attendance [period] - who shows up: sign-ups vs actually playing
-/records             - club records (biggest win, streaks, best single games, all-time leaders)
+/records             - records across both clubs (biggest win, streaks, best single games, all-time leaders)
 /wrapped [player]    - Season Wrapped: a player's season so far on a shareable card
 """
 import asyncio
@@ -19,16 +19,29 @@ from cogs.stats import player_autocomplete, send_screen
 PERIODS = [app_commands.Choice(name=label, value=key) for key, (label, _) in I.ATTENDANCE_DAYS.items()]
 
 
-def _records(guild_id: str, cid: int, name: str):
+def _records(guild_id: str, cid, name: str):
     import potd
     import records
     from config import CLUB_COLOUR
-    return records.build_embed(name, cid, potd.leaders(guild_id, cid, 1), CLUB_COLOUR)
+    return records.build_embed(name, cid, potd.leaders(guild_id, None, 1), CLUB_COLOUR)
+
+
+def all_clubs() -> tuple[list[int], str]:
+    """Every tracked club's id, and a label like 'MADBOYS FC & GRAYSBOYS'."""
+    from clubs import monitored_clubs
+    try:
+        clubs = monitored_clubs()
+    except Exception:
+        clubs = []
+    if not clubs:
+        return [club_id()], club_name()
+    return [c["club_id"] for c in clubs], " & ".join(c["name"] for c in clubs)
 
 
 async def build_records(guild_id: str):
-    """Records page for the current club (runs the queries off the main loop)."""
-    return await asyncio.to_thread(_records, str(guild_id), club_id(), club_name())
+    """Records across every tracked club (runs the queries off the main loop)."""
+    ids, label = all_clubs()
+    return await asyncio.to_thread(_records, str(guild_id), ids, label)
 
 
 async def build_wrapped(guild_id, name: Optional[str]):

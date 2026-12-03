@@ -529,35 +529,34 @@ class MatchdayCog(commands.Cog):
                     await channel.send("\n".join(lines)[:2000], allowed_mentions=discord.AllowedMentions.none())
                 except discord.HTTPException:
                     log.warning("Couldn't post the void-game note")
-        pos_cog = self.bot.get_cog("PositionsCog")
-        if new and not quiet and pos_cog and guild:
-            await pos_cog.check_notes(guild, sorted(linked_players))
         return quiet, new
 
     async def _announce_records(self, jobs: list):
-        """'New club record!' post when this check's games broke one (biggest win, most goals in a game...)."""
+        """'New record!' post when this check's games broke one (biggest win, most goals in a game...).
+        Records count every tracked club together, so this is one check and at most one post."""
         import records
-        for club, guild, new in jobs:
-            if not guild or not new or not self.posting_enabled(str(guild.id)):
-                continue
-            try:
-                key = f"records:streak:{club['club_id']}"
-                lines, streak = await asyncio.to_thread(
-                    records.broken_by, club["club_id"], {pm.match_id for pm in new if pm.club_id == club["club_id"]},
-                    get_setting("global", key))
-                if streak != get_setting("global", key):
-                    set_setting("global", key, streak)
-                if not lines:
-                    continue
-                cid = self.channel_id_for(str(guild.id))
-                channel = await self._channel(cid) if cid else None
-                if channel:
-                    embed = discord.Embed(title=f"📜 New {club['name']} record{'s' if len(lines) > 1 else ''}!",
-                                          description="\n".join(lines)[:4000], colour=0xF1C40F)
-                    embed.set_footer(text="See every record with /records or 🏆 Records on the panel")
-                    await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-            except Exception:
-                log.exception("Record check failed: %s", club["name"])
+        from cogs.insights import all_clubs
+        new_ids = {pm.match_id for _, guild, new in jobs if guild and new for pm in new}
+        guild = next((g for _, g, new in jobs if g and new), None)
+        if not new_ids or not guild or not self.posting_enabled(str(guild.id)):
+            return
+        ids, label = all_clubs()
+        key = "records:streak:all"
+        try:
+            lines, streak = await asyncio.to_thread(records.broken_by, ids, new_ids, get_setting("global", key))
+            if streak != get_setting("global", key):
+                set_setting("global", key, streak)
+            if not lines:
+                return
+            cid = self.channel_id_for(str(guild.id))
+            channel = await self._channel(cid) if cid else None
+            if channel:
+                embed = discord.Embed(title=f"📜 New record{'s' if len(lines) > 1 else ''}! ({label})",
+                                      description="\n".join(lines)[:4000], colour=0xF1C40F)
+                embed.set_footer(text="See every record with /records or 🏆 Records on the panel")
+                await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            log.exception("Record check failed")
 
     async def _award_badges(self, jobs: list):
         """Badges for everyone in this check's new games (all clubs at once, one announcement)."""

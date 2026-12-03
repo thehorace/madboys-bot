@@ -1,5 +1,6 @@
 """
-Club records from every game the bot has saved (per club).
+Club records from every game the bot has saved, across every tracked club
+(MADBOYS FC and GRAYSBOYS are the same squad, so their games count together).
 
 Ties go to whoever set the record first, so a record only changes hands when it's beaten.
 `broken_by()` says which records a batch of new games just broke, for the "New club record!" post.
@@ -61,12 +62,19 @@ def _streaks(results: list) -> dict:
     return {"win": best["win"], "unbeaten": best["unbeaten"], "current": current}
 
 
-def compute(cid: int) -> dict:
+def _ids(cid) -> list[int]:
+    return [int(c) for c in cid] if isinstance(cid, (list, tuple, set)) else [int(cid)]
+
+
+def compute(cid) -> dict:
+    """Records for one club id, or a list of ids added up together."""
+    ids = _ids(cid)
+    marks = ",".join("?" * len(ids))
     out: dict = {"games": 0, "team": {}, "player_game": {}, "player_total": {}}
     with connect() as conn:
         results = [dict(r) for r in conn.execute(
-            "SELECT match_id, ts, result, our_goals, opp_goals, opp_name FROM matches WHERE club_id=? ORDER BY ts, match_id",
-            (cid,))]
+            f"SELECT match_id, ts, result, our_goals, opp_goals, opp_name FROM matches WHERE club_id IN ({marks}) "
+            f"ORDER BY ts, match_id", ids)]
         out["games"] = len(results)
         if not results:
             return out
@@ -86,13 +94,13 @@ def compute(cid: int) -> dict:
             row = conn.execute(f"""
                 SELECT mp.name, {col} AS value, m.match_id, m.ts, m.opp_name, m.our_goals, m.opp_goals
                 FROM matches m CROSS JOIN match_players mp ON mp.club_id=m.club_id AND mp.match_id=m.match_id
-                WHERE m.club_id=? AND {col} IS NOT NULL AND {col} > 0 {extra}
-                ORDER BY {col} DESC, m.ts ASC LIMIT 1""", (cid,)).fetchone()
+                WHERE m.club_id IN ({marks}) AND {col} IS NOT NULL AND {col} > 0 {extra}
+                ORDER BY {col} DESC, m.ts ASC LIMIT 1""", ids).fetchone()
             if row:
                 out["player_game"][key] = {"name": row["name"], "value": row["value"], **_game(row)}
         cols = ", ".join(f"{expr} AS {key}" for key, (expr, _, _) in PLAYER_TOTAL.items())
         totals = conn.execute(f"SELECT MIN(mp.name) AS name, MIN(mp.rowid) AS first, {cols} FROM match_players mp "
-                              f"WHERE mp.club_id=? GROUP BY LOWER(mp.name)", (cid,)).fetchall()
+                              f"WHERE mp.club_id IN ({marks}) GROUP BY LOWER(mp.name)", ids).fetchall()
         for key in PLAYER_TOTAL:   # one pass for all four; ties go to whoever appeared first
             best = min((r for r in totals if (r[key] or 0) > 0), key=lambda r: (-r[key], r["first"]), default=None)
             if best:
@@ -108,13 +116,13 @@ def _when(g: dict) -> str:
     return f"{g['our']}–{g['their']} vs {g['opp']} · <t:{g['ts']}:d>"
 
 
-def build_embed(club_name: str, cid: int, potd_leaders: Optional[list] = None,
+def build_embed(club_name: str, cid, potd_leaders: Optional[list] = None,
                 colour: int = 0xF1C40F) -> discord.Embed | str:
     rec = compute(cid)
     if not rec["games"]:
         return f"No games saved for {club_name} yet — records appear after the first tracked match."
     t = rec["team"]
-    embed = discord.Embed(title=f"🏆 {club_name} — Club records", colour=colour,
+    embed = discord.Embed(title=f"🏆 {club_name} — Records", colour=colour,
                           description=f"From all {rec['games']} games the bot has saved. Ties go to whoever did it first.")
     lines = []
     if t.get("biggest_win"):
@@ -156,7 +164,7 @@ def build_embed(club_name: str, cid: int, potd_leaders: Optional[list] = None,
     return embed
 
 
-def broken_by(cid: int, new_match_ids: set[str], announced_streak: Optional[str] = None) -> tuple[list[str], Optional[str]]:
+def broken_by(cid, new_match_ids: set[str], announced_streak: Optional[str] = None) -> tuple[list[str], Optional[str]]:
     """
     Plain lines for records the new games just set, plus the streak key to remember
     (so a win streak is announced once when it becomes the record, not after every extra win).

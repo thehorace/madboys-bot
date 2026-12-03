@@ -725,6 +725,7 @@ class SessionReportsCog(commands.Cog):
                 continue
             attempted_potd.add(record['session_id'])
             await self.post_player_of_the_day(guild, channel, record)
+            await self.post_ai_summary(guild, channel, record)
         await self.deliver_recap_edits(guild)
         await self.retry_player_of_the_day(guild, now, attempted_potd, settings)
         errors.extend(await self.send_personal_summaries(guild, now))
@@ -900,6 +901,35 @@ class SessionReportsCog(commands.Cog):
             await report_health(self.bot, gid, "Player of the Day",
                                 "Couldn't post the Player of the Day card. Check the recap channel's permissions "
                                 "(Attach Files) and the logs.")
+
+    async def post_ai_summary(self, guild, channel, record):
+        """A few AI-written lines about the night, under the recap. One try per session; never blocks anything."""
+        import session_story
+        gid, sid = str(guild.id), record["session_id"]
+        key = f"aisummary:{sid}"
+        chat = self.bot.get_cog("ChatCog")
+        if not session_story.enabled() or chat is None or get_setting(gid, key):
+            return
+        set_setting(gid, key, "1")   # mark first: one AI call per session, even if posting fails
+        try:
+            rows = await asyncio.to_thread(session_matches, record)
+            names = {cid: club_for(cid)["name"] for cid in {r["club_id"] for r in rows}}
+            with connect() as conn:
+                try:
+                    row = conn.execute("SELECT name FROM session_potd WHERE session_id=?", (sid,)).fetchone()
+                except Exception:
+                    row = None
+            text = session_story.facts(record, rows, names, row["name"] if row else None)
+            if not text:
+                return
+            story = await chat.write_text(session_story.INSTRUCTIONS, text)
+            if not story:
+                return
+            embed = discord.Embed(title="🎙️ Tonight in a nutshell", description=story[:1500], colour=CLUB_COLOUR)
+            embed.set_footer(text="Written by AI from tonight's stats")
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            log.exception("AI session summary failed for session %s", sid)
 
     async def send_personal_summaries(self, guild, now):
         """Retry transient failures per recipient; never replay delivered or old DMs."""
