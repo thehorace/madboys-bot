@@ -148,3 +148,33 @@ class RotationRemovedTests(Base):
         prefs = {"a": ["CB", "CM"], "b": ["CB", "CM"]}
         recent = {"a": ["CB"] * 6, "b": ["CM"] * 6}          # long runs no longer force a swap
         self.assertEqual(suggest_lineup(["CB1", "CM1"], prefs, recent), {"CB1": "a", "CM1": "b"})
+
+
+class ChatSessionSummaryTests(BothClubsBase):
+    def add_session(self, starts, match_ids, players):
+        with __import__("db").connect() as conn:
+            sid = conn.execute("INSERT INTO sessions (guild_id,channel_id,starts_at,created_by) VALUES ('10','1',?,'1')",
+                               (starts,)).lastrowid
+            conn.execute("INSERT INTO session_history (session_id,guild_id,ended_at,outcome,match_ids,rsvps,players) "
+                         "VALUES (?,'10',?,'completed',?,'[]',?)",
+                         (sid, starts + 7200, json.dumps(match_ids), json.dumps(players)))
+        return sid
+
+    async def test_latest_session_gives_standout_facts(self):
+        old = self.game(self.now - 90000, "L", [("Ali", {})], gf=0, ga=3, opp="Old FC")
+        a = self.game(self.now - 7000, "W", [("Fauz", {"g": 2})], gf=5, ga=0, opp="Sixers")
+        b = self.game(self.now - 6000, "L", [("Fauz", {})], gf=1, ga=2, club=self.other, opp="Samie")
+        player = {"name": "Fauz", "club_id": CLUB_ID, "games": 2, "goals": 2, "assists": 0, "rating": 8.0,
+                  "motm": 1, "tackles": 0, "saves": 0, "passes": 0, "attempts": 0}
+        self.add_session(self.now - 100000, [old], [])
+        self.add_session(self.now - 8000, [a, f"{self.other}:{b}"], [player])
+        out = C.tool_session_summary("10")
+        self.assertIn("Sixers", out["facts"])
+        self.assertIn("Samie", out["facts"])
+        self.assertNotIn("Old FC", out["facts"])
+        self.assertIn("- Fauz: 2 games, 2G 0A", out["facts"])
+        self.assertIn("stood out", out["how_to_answer"])
+        self.assertIn("Old FC", C.tool_session_summary("10", 1)["facts"])
+        self.assertIn("error", C.tool_session_summary("10", 5))
+        names = [d["name"] for d in C.TOOL_DECLARATIONS[0]["functionDeclarations"]]
+        self.assertIn("get_session_summary", names)

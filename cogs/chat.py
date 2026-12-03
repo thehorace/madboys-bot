@@ -403,6 +403,37 @@ def tool_form(club_id, player=None, last=5, days=None):
             "players": out}
 
 
+SESSION_ANSWER = ("Answer like a short end-of-night summary: how the night went overall, who stood out and why "
+                  "(with their numbers), and one thing the squad could do better next time, based on the numbers. "
+                  "Only use these facts.")
+
+
+def tool_session_summary(guild_id, sessions_ago=0):
+    """The latest finished session (or one N sessions back), as the same facts the nightly AI summary uses."""
+    from cogs.session_reports import history, session_matches
+    from clubs import club_for
+    import session_story
+    done = [r for r in history(str(guild_id)) if r.get("outcome") == "completed"]
+    try:
+        n = max(0, int(sessions_ago or 0))
+    except (TypeError, ValueError):
+        n = 0
+    if n >= len(done):
+        return {"error": "No finished session saved that far back. Use get_recent_results instead."}
+    record = done[n]
+    rows = session_matches(record)
+    names = {cid: club_for(cid)["name"] for cid in {r["club_id"] for r in rows}}
+    with connect() as conn:
+        try:
+            row = conn.execute("SELECT name FROM session_potd WHERE session_id=?", (record["session_id"],)).fetchone()
+        except Exception:
+            row = None
+    text = session_story.facts(record, rows, names, row["name"] if row else None)
+    if not text:
+        return {"error": "That session has no saved games."}
+    return {"session_started": record.get("starts_at"), "facts": text, "how_to_answer": SESSION_ANSWER}
+
+
 TOOLS = {
     "get_opponent_records": tool_opponent_records,
     "list_players": tool_list_players,
@@ -503,7 +534,13 @@ TOOL_DECLARATIONS = [{"functionDeclarations": [
      "parameters": {"type": "OBJECT", "properties": {
          "player": {"type": "STRING", "description": "Optional: one player's EA name"},
          "last": {"type": "NUMBER", "description": "How many recent games count as current form (default 5)"},
-         "days": _days, "club": _club}}}
+         "days": _days, "club": _club}}},
+    {"name": "get_session_summary",
+     "description": "A finished session (a night of games): every result, each player's numbers and Player of the Day. "
+                    "Use for 'how was last night / yesterday / tonight', 'session in a nutshell', 'who stood out tonight'. "
+                    "Then say how the night went, who stood out with their numbers, and one thing to do better.",
+     "parameters": {"type": "OBJECT", "properties": {
+         "sessions_ago": {"type": "NUMBER", "description": "0 = the latest finished session (default), 1 = the one before"}}}}
 ]}]
 
 
@@ -766,6 +803,9 @@ class ChatCog(commands.Cog):
                             screen = await show_feature(self.bot, guild_id, club, feature, asker_ea=asker_ea, **params)
                             return 200, FeatureReply(command, screen)
                         result = {"error": "That report is unavailable in this context. Use the registered slash commands."}
+                    elif name == "get_session_summary":
+                        result = (await asyncio.to_thread(tool_session_summary, guild_id, args.get("sessions_ago", 0))
+                                  if guild_id else {"error": "Sessions are only available in the server."})
                     elif fn and club_id:
                         args = dict(args)
                         ids = lookup_clubs(args.pop("club", None), club_id)
