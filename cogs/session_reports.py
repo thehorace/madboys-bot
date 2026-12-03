@@ -919,15 +919,19 @@ class SessionReportsCog(commands.Cog):
                     row = conn.execute("SELECT name FROM session_potd WHERE session_id=?", (sid,)).fetchone()
                 except Exception:
                     row = None
-            text = session_story.facts(record, rows, names, row["name"] if row else None)
-            if not text:
+            summary = session_story.summarise(record, rows, names, row["name"] if row else None)
+            if not summary:
                 return
-            story = await chat.write_text(session_story.INSTRUCTIONS, text)
+            story = await chat.write_text(session_story.INSTRUCTIONS, session_story.text_of(summary))
             if not story:
                 return
+            from cogs.sessions import _tz
+            png = await asyncio.to_thread(session_story.render_card, summary, _tz(gid))
             embed = discord.Embed(title="🎙️ Tonight in a nutshell", description=story[:1500], colour=CLUB_COLOUR)
             embed.set_footer(text="Written by AI from tonight's stats")
-            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            # the picture goes on top: an attachment shows above the embed
+            await channel.send(embed=embed, file=discord.File(io.BytesIO(png), "session.png"),
+                               allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             log.exception("AI session summary failed for session %s", sid)
 

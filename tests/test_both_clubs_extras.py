@@ -115,6 +115,7 @@ class SessionStoryTests(BothClubsBase):
             await cog.post_ai_summary(guild, channel, self.record())      # second time: already done
         self.assertEqual(chat.write_text.await_count, 1)
         self.assertEqual(channel.send.await_args.kwargs["embed"].description, "Big night lads.")
+        self.assertEqual(channel.send.await_args.kwargs["file"].filename, "session.png")   # card on top
         self.assertEqual(get_setting("10", "aisummary:7"), "1")
 
         chat.write_text = AsyncMock(return_value=None)                    # AI unavailable: nothing posted
@@ -178,3 +179,26 @@ class ChatSessionSummaryTests(BothClubsBase):
         self.assertIn("error", C.tool_session_summary("10", 5))
         names = [d["name"] for d in C.TOOL_DECLARATIONS[0]["functionDeclarations"]]
         self.assertIn("get_session_summary", names)
+
+
+    async def test_chat_answer_comes_with_the_session_picture(self):
+        a = self.game(self.now - 7000, "W", [("Fauz", {"g": 2})], gf=5, ga=0, opp="Sixers")
+        self.add_session(self.now - 8000, [a], [{"name": "Fauz", "club_id": CLUB_ID, "games": 1, "goals": 2,
+                                                 "assists": 0, "rating": 9.0, "motm": 1, "tackles": 0, "saves": 0,
+                                                 "passes": 5, "attempts": 6}])
+        cog = C.ChatCog(SimpleNamespace(get_guild=lambda g: None))
+        call = {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "get_session_summary", "args": {}}}]}}]}
+        text = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Fauz ran the show."}]}}]}
+        cog._call_gemini = AsyncMock(side_effect=[(200, call), (200, text)])
+        status, out = await cog._generate_reply({"contents": []}, {"club_id": CLUB_ID, "name": "MADBOYS FC"},
+                                                "m", "10", None, {}, {})
+        self.assertEqual(status, 200)
+        self.assertIsInstance(out, C.PictureReply)
+        self.assertEqual(out.text, "Fauz ran the show.")
+        self.assertTrue(out.png.startswith(b"\x89PNG"))
+        sent = AsyncMock()
+        message = SimpleNamespace(guild=None, reply=sent, channel=SimpleNamespace(id=1))
+        self.assertTrue(await cog._send_picture(message, out))
+        self.assertEqual(sent.await_args.kwargs["embed"].description, "Fauz ran the show.")
+        self.assertEqual(sent.await_args.kwargs["file"].filename, "result.png")

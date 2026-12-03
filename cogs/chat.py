@@ -15,6 +15,7 @@ Env vars (set in Railway):
 """
 
 import asyncio
+from dataclasses import dataclass
 import json
 import logging
 import math
@@ -410,6 +411,11 @@ SESSION_ANSWER = ("Answer like a short end-of-night summary: how the night went 
 
 def tool_session_summary(guild_id, sessions_ago=0):
     """The latest finished session (or one N sessions back), as the same facts the nightly AI summary uses."""
+    return session_summary_data(guild_id, sessions_ago)[0]
+
+
+def session_summary_data(guild_id, sessions_ago=0):
+    """(lookup result for the AI, summary dict for the card or None)."""
     from cogs.session_reports import history, session_matches
     from clubs import club_for
     import session_story
@@ -419,7 +425,7 @@ def tool_session_summary(guild_id, sessions_ago=0):
     except (TypeError, ValueError):
         n = 0
     if n >= len(done):
-        return {"error": "No finished session saved that far back. Use get_recent_results instead."}
+        return {"error": "No finished session saved that far back. Use get_recent_results instead."}, None
     record = done[n]
     rows = session_matches(record)
     names = {cid: club_for(cid)["name"] for cid in {r["club_id"] for r in rows}}
@@ -428,10 +434,12 @@ def tool_session_summary(guild_id, sessions_ago=0):
             row = conn.execute("SELECT name FROM session_potd WHERE session_id=?", (record["session_id"],)).fetchone()
         except Exception:
             row = None
-    text = session_story.facts(record, rows, names, row["name"] if row else None)
-    if not text:
-        return {"error": "That session has no saved games."}
-    return {"session_started": record.get("starts_at"), "facts": text, "how_to_answer": SESSION_ANSWER}
+    summary = session_story.summarise(record, rows, names, row["name"] if row else None)
+    if not summary:
+        return {"error": "That session has no saved games."}, None
+    return ({"session_started": record.get("starts_at"), "facts": session_story.text_of(summary),
+             "how_to_answer": SESSION_ANSWER + " A picture of the night is attached above your answer, "
+                                               "so keep the text short and don't list every result."}, summary)
 
 
 TOOLS = {
@@ -591,6 +599,16 @@ def _system_prompt(club_name, asker, asker_ea, catalogue):
     )
 
 
+@dataclass(frozen=True)
+class PictureReply:
+    """An AI answer with a picture shown above it (e.g. the session card)."""
+    text: str
+    png: bytes
+
+    def summary(self):
+        return self.text
+
+
 # Replies used when the AI itself failed. These don't count towards anyone's daily question limit.
 AI_BUSY = "Gemini is rate-limited. You can still see your saved stats with `/stats`."
 AI_REJECTED = "Gemini rejected the request. An admin can check Bot Status. Saved stats are available in `/stats`."
@@ -745,7 +763,7 @@ class ChatCog(commands.Cog):
             status, reply = 503, None
         if reply is not None:
             if status == 200:
-                history_text = reply.summary() if isinstance(reply, (PlayerComparison, FeatureReply)) else reply
+                history_text = reply.summary() if isinstance(reply, (PlayerComparison, FeatureReply, PictureReply)) else reply
                 self._remember(history_key, user_turn, history_text)
             return reply
         if status == 429:
@@ -758,6 +776,7 @@ class ChatCog(commands.Cog):
         club_id = club["club_id"]
         # Start the fallback from plain chat history so it never receives another model's signatures.
         contents = list(body["contents"])
+        picture = None   # a card to show above the answer (e.g. the session picture)
         for _ in range(MAX_TOOL_ROUNDS + 1):
             status, data = await self._call_gemini({**body, "contents": contents}, model)
             if data is None:
@@ -774,7 +793,7 @@ class ChatCog(commands.Cog):
             if not calls:
                 reply = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
                 reply = reply or "🤔 Not sure what to say to that."
-                return 200, reply
+                return 200, PictureReply(reply, picture) if picture else reply
 
             # Run each lookup Gemini asked for, then hand the results back.
             contents = [*contents, content]  # Preserve the model turn and its thought signatures.
@@ -804,8 +823,15 @@ class ChatCog(commands.Cog):
                             return 200, FeatureReply(command, screen)
                         result = {"error": "That report is unavailable in this context. Use the registered slash commands."}
                     elif name == "get_session_summary":
-                        result = (await asyncio.to_thread(tool_session_summary, guild_id, args.get("sessions_ago", 0))
-                                  if guild_id else {"error": "Sessions are only available in the server."})
+                        if guild_id:
+                            result, summary = await asyncio.to_thread(session_summary_data, guild_id,
+                                                                      args.get("sessions_ago", 0))
+                            if summary:
+                                import session_story
+                                from cogs.sessions import _tz
+                                picture = await asyncio.to_thread(session_story.render_card, summary, _tz(guild_id))
+                        else:
+                            result = {"error": "Sessions are only available in the server."}
                     elif fn and club_id:
                         args = dict(args)
                         ids = lookup_clubs(args.pop("club", None), club_id)
@@ -892,6 +918,26 @@ class ChatCog(commands.Cog):
                 log.info("Feature preview unavailable in channel %s", message.channel.id)
         await message.reply(f"Open `{feature.command}` to see this report.", **options)
 
+    async def _send_picture(self, message, reply: PictureReply) -> bool:
+        """Picture on top, the answer underneath (an attachment shows above an embed). False if not allowed."""
+        guild = message.guild
+        permissions = message.channel.permissions_for(guild.me) if guild and guild.me else None
+        if permissions is not None and not (permissions.attach_files and permissions.embed_links):
+            return False
+        from cogs.stats import card_file
+        from config import CLUB_COLOUR
+        embed = discord.Embed(description=reply.text[:4000], colour=CLUB_COLOUR)
+        file = card_file(reply.png)
+        try:
+            await message.reply(embed=embed, file=file, mention_author=False,
+                                allowed_mentions=discord.AllowedMentions.none())
+            return True
+        except discord.Forbidden:
+            log.info("Picture reply unavailable in channel %s", message.channel.id)
+            return False
+        finally:
+            file.close()
+
     @commands.Cog.listener()
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
         # "@bot What..." looks like a text command to discord.py (prefix = mention). The bot only
@@ -941,6 +987,11 @@ class ChatCog(commands.Cog):
         if isinstance(reply, FeatureReply):
             await self._send_feature(message, reply)
             return
+
+        if isinstance(reply, PictureReply):
+            if await self._send_picture(message, reply):
+                return
+            reply = reply.text   # no permission for pictures: plain text below
 
         first = True
         for part in _chunks(reply):
