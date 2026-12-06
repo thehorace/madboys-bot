@@ -43,6 +43,7 @@ COGS = [
     "cogs.awards",
     "cogs.nudges",
     "cogs.progress",
+    "cogs.draft",
     "cogs.chat",
 ]
 
