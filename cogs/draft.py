@@ -154,9 +154,9 @@ class LobbyView(TrackedView):
             await interaction.response.send_message("Add at least 2 players first (guests can't captain).",
                                                     ephemeral=True)
             return
-        D.random_captains(d["state"])
-        await asyncio.to_thread(D.save, d)
-        await interaction.response.edit_message(embed=lobby_embed(d), view=self)
+        d = await _cog(interaction).edit_lobby(d["id"], D.random_captains)
+        if d:
+            await interaction.response.edit_message(embed=lobby_embed(d), view=self)
 
     @discord.ui.button(label="Start draft", emoji="▶️", style=discord.ButtonStyle.success,
                        custom_id="madboys:draft:start", row=1)
@@ -212,13 +212,12 @@ class AddPlayersView(discord.ui.View):
 
     @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Choose players to add", min_values=1, max_values=10)
     async def chosen(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
-        d = await asyncio.to_thread(D.get, self.draft_id)
-        if not d or d["state"]["phase"] != "lobby":
+        people = {str(u.id): u.display_name for u in select.values if not u.bot}
+        d = await _cog(interaction).edit_lobby(self.draft_id, lambda s: D.add_players(s, people, "➕"))
+        if not d:
             await interaction.response.edit_message(content="The draft has already started.", view=None)
             return
-        people = {str(u.id): u.display_name for u in select.values if not u.bot}
-        added = D.add_players(d["state"], people, "➕")
-        await asyncio.to_thread(D.save, d)
+        added = d["result"]
         await _refresh_lobby(interaction, d)
         text = (f"Added {', '.join(people[p] for p in added)}." if added
                 else "They're already in (or the pool is full at 25).")
@@ -233,13 +232,13 @@ class GuestModal(discord.ui.Modal, title="Add a guest player"):
         self.draft_id = draft_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        d = await asyncio.to_thread(D.get, self.draft_id)
-        if not d or d["state"]["phase"] != "lobby":
+        name = str(self.name.value).strip()
+        d = await interaction.client.get_cog("DraftCog").edit_lobby(
+            self.draft_id, lambda s: D.add_players(s, {f"guest:{name.casefold()}": name}, "👤"))
+        if not d:
             await interaction.response.send_message("The draft has already started.", ephemeral=True)
             return
-        name = str(self.name.value).strip()
-        added = D.add_players(d["state"], {f"guest:{name.casefold()}": name}, "👤")
-        await asyncio.to_thread(D.save, d)
+        added = d["result"]
         await interaction.response.edit_message(embed=lobby_embed(d), view=LobbyView())
         if not added:
             await interaction.followup.send("That name is already in (or the pool is full at 25).", ephemeral=True)
@@ -263,17 +262,14 @@ class PoolPickView(discord.ui.View):
         self.add_item(select)
 
     async def chosen(self, interaction: discord.Interaction):
-        d = await asyncio.to_thread(D.get, self.draft_id)
-        if not d or d["state"]["phase"] != "lobby":
+        values = list(self.select.values)
+        change = (lambda s: D.set_captains(s, values)) if self.mode == "captains" else (lambda s: D.remove_players(s, values))
+        d = await _cog(interaction).edit_lobby(self.draft_id, change)
+        if not d:
             await interaction.response.edit_message(content="The draft has already started.", view=None)
             return
-        if self.mode == "captains":
-            D.set_captains(d["state"], self.select.values)
-            text = "Captains: " + " vs ".join(_name(d["state"], p) for p in d["state"]["captains"])
-        else:
-            D.remove_players(d["state"], self.select.values)
-            text = "Removed."
-        await asyncio.to_thread(D.save, d)
+        text = ("Captains: " + " vs ".join(_name(d["state"], p) for p in d["state"]["captains"])
+                if self.mode == "captains" else "Removed.")
         await _refresh_lobby(interaction, d)
         await interaction.response.edit_message(content=text, view=None)
 
@@ -323,11 +319,26 @@ class DraftCog(commands.Cog):
     def lock(self, draft_id: int) -> asyncio.Lock:
         return self.locks.setdefault(draft_id, asyncio.Lock())
 
+    async def edit_lobby(self, draft_id: int, change) -> dict | None:
+        """Apply change(state) to the latest saved lobby, one edit at a time. None if it already started."""
+        async with self.lock(draft_id):
+            d = await asyncio.to_thread(D.get, draft_id)
+            if not d or d["state"]["phase"] != "lobby":
+                return None
+            d["result"] = change(d["state"])
+            await asyncio.to_thread(D.save, d)
+            return d
+
     @app_commands.command(name="draft", description="Captains' draft: two captains pick teams from tonight's players")
     @app_commands.guild_only()
     async def draft_cmd(self, interaction: discord.Interaction):
         gid = str(interaction.guild_id)
         current = await asyncio.to_thread(D.active, gid)
+        if current and current.get("message_id") and not await self._message_exists(current):
+            current["state"]["phase"] = "cancelled"      # its message was deleted: let a new draft start
+            current["state"]["deadline"] = None
+            await asyncio.to_thread(D.save, current)
+            current = None
         if current and current.get("message_id"):
             link = f"https://discord.com/channels/{gid}/{current['channel_id']}/{current['message_id']}"
             await interaction.response.send_message(f"There's already a draft going: {link}", ephemeral=True)
@@ -346,8 +357,24 @@ class DraftCog(commands.Cog):
         message = await interaction.original_response()
         await asyncio.to_thread(D.set_message, draft_id, message.id)
 
+    async def _message_exists(self, d: dict) -> bool:
+        channel = self.bot.get_channel(int(d["channel_id"]))
+        if channel is None:
+            return False
+        try:
+            await channel.fetch_message(int(d["message_id"]))
+            return True
+        except discord.NotFound:
+            return False
+        except discord.HTTPException:
+            return True   # can't tell (e.g. Discord hiccup): assume it's still there
+
     async def begin(self, interaction: discord.Interaction, d: dict):
         async with self.lock(d["id"]):
+            d = await asyncio.to_thread(D.get, d["id"])      # someone may have pressed Start a moment earlier
+            if d["state"]["phase"] != "lobby" or D.can_start(d["state"]):
+                await interaction.response.send_message("The draft has already started.", ephemeral=True)
+                return
             D.start(d["state"])
             await asyncio.to_thread(D.save, d)
             info = await asyncio.to_thread(D.player_info, d["guild_id"], d["state"]["pool"])
@@ -389,6 +416,25 @@ class DraftCog(commands.Cog):
                 await interaction.response.edit_message(embed=board_embed(d, info), view=BoardView(d, info))
         if done:
             await self.post_results(d, info)
+        else:
+            await self.ping_if_new_turn(d, cap)
+
+    async def ping_if_new_turn(self, d: dict, previous: str):
+        """Snake order: the turn changes hands every 2 picks. Ping the captain whose turn it now is
+        (board edits don't notify anyone). The ping tidies itself away when the pick timer ends."""
+        s = d["state"]
+        cap = D.on_the_clock(s)
+        if not cap or cap == previous or not cap.isdigit():
+            return
+        channel = self.bot.get_channel(int(d["channel_id"]))
+        if channel is None:
+            return
+        try:
+            await channel.send(f"⏱️ <@{cap}> you're on the clock — pick #{len(s['picks']) + 1} on the board above.",
+                               delete_after=D.PICK_SECONDS,
+                               allowed_mentions=discord.AllowedMentions(users=[discord.Object(int(cap))]))
+        except discord.HTTPException:
+            pass
 
     @tasks.loop(seconds=10)
     @survive
@@ -401,6 +447,7 @@ class DraftCog(commands.Cog):
                 if s["phase"] != "drafting" or not s["deadline"] or s["deadline"] > time.time():
                     continue
                 info = await asyncio.to_thread(D.player_info, d["guild_id"], s["pool"])
+                previous = D.on_the_clock(s)
                 done = D.pick(s, D.best_available(s, info), auto=True)
                 await asyncio.to_thread(D.save, d)
                 channel = self.bot.get_channel(int(d["channel_id"]))
@@ -413,6 +460,8 @@ class DraftCog(commands.Cog):
                         log.info("Couldn't update draft board %s", d["id"])
             if done:
                 await self.post_results(d, info)
+            elif s["phase"] == "drafting":
+                await self.ping_if_new_turn(d, previous)
 
     @timer.before_loop
     async def _before(self):

@@ -163,3 +163,35 @@ class DraftFlowTests(Base):
         self.assertEqual([o.value for o in view.pick_menu.options], ["102", "103", "104"])
         self.assertIn("<@101>", board_embed(d, {}).description)
         self.assertIsInstance(view.pick_menu, discord.ui.Select)
+
+    async def test_double_start_does_not_reflip_and_turn_change_pings(self):
+        d = D.get(self.draft_id)
+        first, second = interaction("100"), interaction("101")
+        with patch.object(D.random, "randint", return_value=0):
+            await self.cog.begin(first, d)
+        with patch.object(D.random, "randint", return_value=1):
+            await self.cog.begin(second, d)                          # pressed a moment later with a stale copy
+        self.assertIn("already started", second.response.send_message.await_args.args[0])
+        self.assertEqual(D.get(self.draft_id)["state"]["first"], 0)
+        await self.cog.make_pick(interaction("100"), "102")
+        ping = self.channel.send.await_args
+        self.assertIn("<@101> you're on the clock", ping.args[0])
+        self.assertEqual(ping.kwargs["delete_after"], D.PICK_SECONDS)
+
+    async def test_lobby_edits_never_overwrite_each_other(self):
+        import asyncio
+        await asyncio.gather(*(self.cog.edit_lobby(self.draft_id, lambda s, i=i: D.add_players(s, {f"9{i}": "x"}))
+                               for i in range(5)))
+        self.assertEqual(len(D.get(self.draft_id)["state"]["pool"]), 10)
+        d = D.get(self.draft_id)
+        D.start(d["state"])
+        D.save(d)
+        self.assertIsNone(await self.cog.edit_lobby(self.draft_id, D.random_captains))
+
+    async def test_deleted_lobby_lets_a_new_draft_start(self):
+        async def gone(_):
+            raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "gone")
+        self.channel.fetch_message = gone
+        self.assertFalse(await self.cog._message_exists(D.get(self.draft_id)))
+        self.channel.fetch_message = AsyncMock()
+        self.assertTrue(await self.cog._message_exists(D.get(self.draft_id)))
