@@ -2,9 +2,10 @@
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import db
 from cogs import session_reports as R
@@ -138,6 +139,10 @@ class TonightEndToEndTests(unittest.IsolatedAsyncioTestCase):
                                      get_member=lambda u: self.member if u == 42 else None, fetch_member=AsyncMock())
 
     async def test_recap_and_player_of_the_day_post(self):
+        # the end-of-night awards post is tested on its own; this test counts recap posts
+        _awards = patch.object(R.SessionReportsCog, "post_night_awards", unittest.mock.AsyncMock())
+        _awards.start()
+        self.addCleanup(_awards.stop)
         from unittest.mock import AsyncMock
         cog = R.SessionReportsCog(SimpleNamespace(get_cog=lambda n: None))
         now = S + 10080 + 80 * 60          # ~9:40pm

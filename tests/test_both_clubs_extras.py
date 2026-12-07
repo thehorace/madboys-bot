@@ -119,11 +119,17 @@ class SessionStoryTests(BothClubsBase):
         self.assertTrue(get_setting("10", "aisummary:7"))                      # done; holds the message id
         self.assertEqual(channel.send.await_args.kwargs["embed"].image.url, "attachment://session.png")
 
-        chat.write_text = AsyncMock(return_value=None)                    # AI unavailable: nothing posted
+        chat.write_text = AsyncMock(return_value=None)                    # AI unavailable: card + plain facts
         channel.send.reset_mock()
-        with patch("cogs.session_reports.session_matches", return_value=[row]):
+        with patch("cogs.session_reports.session_matches", return_value=[row]), \
+                patch("cogs.session_reports.asyncio.sleep", AsyncMock()), \
+                patch("cogs.session_reports.report_health", AsyncMock()) as health:
             await cog.post_ai_summary(guild, channel, {**self.record(), "session_id": 8})
-        channel.send.assert_not_awaited()
+        self.assertEqual(chat.write_text.await_count, 2)                  # tried twice
+        embed = channel.send.await_args.kwargs["embed"]
+        self.assertIn("1W 0D 0L", embed.description)
+        self.assertEqual(embed.footer.text, "From tonight's stats")
+        self.assertIn("couldn't write", health.await_args.args[3])
 
     async def test_write_text_falls_back_and_needs_a_key(self):
         cog = C.ChatCog(SimpleNamespace())

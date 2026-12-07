@@ -76,6 +76,14 @@ def facts(record: dict, rows: list[dict], club_names: dict[int, str], potd_name:
     return text_of(s) if s else None
 
 
+def plain_line(s: dict) -> str:
+    """A short factual caption for when the AI can't write one."""
+    line = f"**{s['w']}W {s['d']}D {s['l']}L** across {s['games']} games · {s['gf']}–{s['ga']} on goals."
+    if s.get("potd"):
+        line += f"\n🌟 Player of the Day: **{s['potd']}**"
+    return line
+
+
 def text_of(s: dict) -> str:
     lines = [f"Games: {s['games']} (W{s['w']} D{s['d']} L{s['l']}), scored {s['gf']}, conceded {s['ga']}.",
              "Results in order:"]

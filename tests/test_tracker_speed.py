@@ -144,6 +144,10 @@ class TrackerSpeedTests(TMC.MultiClubTests):
             self.assertIsNone(db.get_setting('10',f"matchday:failing_since:{c['club_id']}"))
 
     async def test_partial_outage_posts_the_overdue_real_recap_once(self):
+        # the end-of-night awards post is tested on its own; this test counts recap posts
+        _awards = patch("cogs.session_reports.SessionReportsCog.post_night_awards", AsyncMock())
+        _awards.start()
+        self.addCleanup(_awards.stop)
         from cogs import session_reports as R
         self.seed()
         self.store(self.primary,'evening',9200)

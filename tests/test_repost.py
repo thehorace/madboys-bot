@@ -24,26 +24,27 @@ class RepostTests(Base):
             self.sid = conn.execute("INSERT INTO sessions (guild_id,channel_id,starts_at,created_by) "
                                     "VALUES ('10','1',?,'1')", (now - 8000,)).lastrowid
             conn.execute("INSERT INTO session_history (session_id,guild_id,ended_at,outcome,match_ids,rsvps,players,"
-                         "message_id) VALUES (?,'10',?,'completed',?,'[]',?,'500')",
+                         "message_id) VALUES (?,'10',?,'completed',?,'[]',?,'500000000000000500')",
                          (self.sid, now - 3000, json.dumps([a]), json.dumps(self.players)))
         from cogs.session_reports import history, session_matches
         result = potd.compute(session_matches(history("10")[0]))
-        potd.save("10", self.sid, result, "42", "501", now - 2000)
+        potd.save("10", self.sid, result, "42", "500000000000000501", now - 2000)
         set_setting("10", f"session:channel:{self.sid}", "5")
+        set_setting("10", f"aisummary:{self.sid}", "1")             # what the nightly post left behind
 
     async def test_old_posts_deleted_and_new_ones_posted_without_a_new_ai_call(self):
         from cogs import session_reports as R
-        deleted, sent, counter = [], [], iter(range(900, 999))
+        deleted, sent, counter = [], [], iter(range(900000000000000900, 900000000000000999))
 
         async def send(**kw):
             sent.append(kw)
             return SimpleNamespace(id=next(counter))
 
-        old_nutshell = SimpleNamespace(id=502, author=SimpleNamespace(id=1),
+        old_nutshell = SimpleNamespace(id=500000000000000502, author=SimpleNamespace(id=1),
                                        embeds=[discord.Embed(title="🎙️ Tonight in a nutshell", description="Old story")])
 
         async def history(**kw):
-            for m in (SimpleNamespace(id=500, author=SimpleNamespace(id=1), embeds=[discord.Embed(title="🏁 Session recap")]),
+            for m in (SimpleNamespace(id=500000000000000500, author=SimpleNamespace(id=1), embeds=[discord.Embed(title="🏁 Session recap")]),
                       old_nutshell):
                 yield m
 
@@ -58,7 +59,7 @@ class RepostTests(Base):
         with patch("cogs.session_reports.get_all_links", return_value={"42": "Fauz"}):
             text = await cog.repost_session(guild, record)
         self.assertIn("Re-posted", text)
-        self.assertEqual(sorted(deleted), [500, 501, 502])
+        self.assertEqual(sorted(deleted), [500000000000000500, 500000000000000501, 500000000000000502])
         self.assertEqual(len(sent), 3)
         self.assertIn("Session recap", sent[0]["embed"].title)
         self.assertIn("Player of the Day", sent[1]["embed"].description)
@@ -67,14 +68,24 @@ class RepostTests(Base):
         chat.write_text.assert_not_awaited()
         with connect() as conn:
             self.assertEqual(conn.execute("SELECT message_id FROM session_history WHERE session_id=?",
-                                          (self.sid,)).fetchone()[0], "900")
+                                          (self.sid,)).fetchone()[0], "900000000000000900")
             self.assertEqual(conn.execute("SELECT message_id FROM session_potd WHERE session_id=?",
-                                          (self.sid,)).fetchone()[0], "901")
+                                          (self.sid,)).fetchone()[0], "900000000000000901")
         self.assertEqual(potd.count_for("10", "Fauz"), 1)                   # not counted twice
-        self.assertEqual(get_setting("10", f"aisummary:{self.sid}"), "902")
+        self.assertEqual(get_setting("10", f"aisummary:{self.sid}"), "900000000000000902")
 
     async def test_recap_layout_has_form_strip(self):
         from cogs import session_reports as R
         embed = R.recap_embed(R.latest_posted("10"))
         self.assertIn("🟩", embed.description)
         self.assertIn("## 1 win", embed.description)
+
+    async def test_one_time_repost_after_the_update(self):
+        from cogs import session_reports as R
+        guild = SimpleNamespace(id=10)
+        cog = object.__new__(R.SessionReportsCog)
+        cog.bot = SimpleNamespace(guilds=[guild])
+        cog.repost_session = AsyncMock(return_value="ok")
+        await cog.on_ready()
+        await cog.on_ready()                                         # reconnects don't do it again
+        cog.repost_session.assert_awaited_once()

@@ -44,6 +44,7 @@ COGS = [
     "cogs.nudges",
     "cogs.progress",
     "cogs.draft",
+    "cogs.predictions",
     "cogs.chat",
 ]
 

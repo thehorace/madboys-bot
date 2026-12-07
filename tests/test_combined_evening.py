@@ -17,6 +17,10 @@ from tests.test_squad_features import Base, SYD, ts
 
 class CombinedEveningTests(Base):
     async def test_delayed_last_game_does_not_create_second_recap_or_potd(self):
+        # the end-of-night awards post is tested on its own; this test counts recap posts
+        _awards = patch.object(R.SessionReportsCog, "post_night_awards", AsyncMock())
+        _awards.start()
+        self.addCleanup(_awards.stop)
         start=ts(2026,10,31,18)
         db.set_setting('10','reports:since',str(start-100))
         db.set_setting('10','reports:gap','30')  # migrate the problematic deployed default

@@ -548,6 +548,10 @@ class MatchdayCog(commands.Cog):
                 set_setting("global", key, streak)
             if not lines:
                 return
+            import night_awards
+            if await asyncio.to_thread(night_awards.in_session, str(guild.id)):
+                await asyncio.to_thread(night_awards.queue, str(guild.id), "record", lines)
+                return
             cid = self.channel_id_for(str(guild.id))
             channel = await self._channel(cid) if cid else None
             if channel:
@@ -812,6 +816,12 @@ class MatchdayCog(commands.Cog):
                 continue
             embed = milestones.card(json.loads(job['payload']), enabled)
             if embed is None:
+                delivery.ack('milestone', job['job_key'])
+                continue
+            import night_awards
+            if await asyncio.to_thread(night_awards.in_session, gid):     # saved for tonight's awards post
+                await asyncio.to_thread(night_awards.queue, gid, "milestone",
+                                        [line for line in embed.description.split("\n") if line.startswith("**")])
                 delivery.ack('milestone', job['job_key'])
                 continue
             try:

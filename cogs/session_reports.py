@@ -262,7 +262,7 @@ def compact_recap(record, rows):
     scored, conceded = sum(r['our_goals'] for r in rows), sum(r['opp_goals'] for r in rows)
     embed = discord.Embed(title='🏁 Session recap' if completed else f"Session {record['outcome']}", colour=CLUB_COLOUR,
         description=f"<t:{record['starts_at']}:D> · {len(rows)} {'match' if len(rows) == 1 else 'matches'} · "
-                    f"{count} {'player' if count == 1 else 'players'}\n\n"
+                    f"{count} {'player' if count == 1 else 'players'}\n"
                     f"## {result_words(rows)}\n"
                     f"⚽ **{scored}** scored · **{conceded}** conceded\n"
                     + (f"{form_line(rows)}" if rows else ''))
@@ -612,10 +612,16 @@ async def potd_message(gid, result, total):
     return embed, discord.File(io.BytesIO(png), "player-of-the-day.png"), did
 
 
+def message_id_of(value):
+    """A saved Discord message id, or None (settings also hold markers like "1")."""
+    value = str(value or "")
+    return int(value) if value.isdigit() and len(value) >= 15 else None
+
+
 def latest_posted(gid):
     """The newest completed session whose recap was actually posted."""
     for record in history(gid):
-        if record.get("outcome") == "completed" and str(record.get("message_id") or "").isdigit():
+        if record.get("outcome") == "completed" and message_id_of(record.get("message_id")):
             return record
     return None
 
@@ -763,6 +769,7 @@ class SessionReportsCog(commands.Cog):
             attempted_potd.add(record['session_id'])
             await self.post_player_of_the_day(guild, channel, record)
             await self.post_ai_summary(guild, channel, record)
+            await self.post_night_awards(guild, channel, record)
         await self.deliver_recap_edits(guild)
         await self.retry_player_of_the_day(guild, now, attempted_potd, settings)
         errors.extend(await self.send_personal_summaries(guild, now))
@@ -960,19 +967,64 @@ class SessionReportsCog(commands.Cog):
         summary = session_story.summarise(record, rows, names, row["name"] if row else None)
         if not summary:
             return None
+        written_by_ai = True
         if story is None:
             chat = self.bot.get_cog("ChatCog")
-            story = await chat.write_text(session_story.INSTRUCTIONS, session_story.text_of(summary)) if chat else None
-        if not story:
-            return None
+            if chat is not None:
+                for attempt in range(2):          # one retry: a busy AI usually answers a few seconds later
+                    story = await chat.write_text(session_story.INSTRUCTIONS, session_story.text_of(summary))
+                    if story:
+                        break
+                    await asyncio.sleep(5)
+        if not story:                              # AI unavailable: still post the card, with the plain facts
+            written_by_ai = False
+            story = session_story.plain_line(summary)
+            await report_health(self.bot, gid, "Session nutshell",
+                                "The AI couldn't write tonight's nutshell, so the card was posted without it. "
+                                "Check the Gemini key and quota.")
+        else:
+            await report_health(self.bot, gid, "Session nutshell")
         png = await asyncio.to_thread(session_story.render_card, summary, _tz(gid))
         embed = discord.Embed(title="🎙️ Tonight in a nutshell", description=story[:1500], colour=CLUB_COLOUR)
         embed.set_image(url="attachment://session.png")
-        embed.set_footer(text="Written by AI from tonight's stats")
+        embed.set_footer(text="Written by AI from tonight's stats" if written_by_ai else "From tonight's stats")
         message = await channel.send(embed=embed, file=discord.File(io.BytesIO(png), "session.png"),
                                      allowed_mentions=discord.AllowedMentions.none())
         set_setting(gid, f"aisummary:{sid}", str(message.id))
         return message
+
+    async def post_night_awards(self, guild, channel, record):
+        """One 'Tonight's awards' post: badges/milestones/records saved during the session, who's on fire,
+        rivalries and predictions. Once per session; skipped when there's nothing to say."""
+        import night_awards
+        gid, sid = str(guild.id), record["session_id"]
+        key = f"nightawards:{sid}"
+        if get_setting(gid, key):
+            return
+        set_setting(gid, key, "1")
+        try:
+            rows = await asyncio.to_thread(session_matches, record)
+            club_ids = sorted({r["club_id"] for r in rows}) or [CLUB_ID]
+            try:
+                club_ids = sorted({c["club_id"] for c in monitored_clubs()} | set(club_ids))
+            except Exception:
+                pass
+            players = sorted({p["name"] for p in json.loads(record.get("players") or "[]")})
+            queued = await asyncio.to_thread(night_awards.take, gid)
+            fire = await asyncio.to_thread(night_awards.on_fire, players, club_ids)
+            rivals = await asyncio.to_thread(night_awards.rivalries, rows, club_ids)
+            preds = []
+            pred_cog = self.bot.get_cog("PredictionsCog")
+            if pred_cog is not None:
+                try:
+                    preds = await pred_cog.score_session(guild, record, rows)
+                except Exception:
+                    log.exception("Scoring predictions failed for session %s", sid)
+            embed = night_awards.build_embed(queued, fire, rivals, preds)
+            if embed is not None:
+                await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            log.exception("Night awards failed for session %s", sid)
 
     async def repost_session(self, guild, record) -> str:
         """Delete a session's recap, Player of the Day and nutshell posts and post them again with the
@@ -984,15 +1036,15 @@ class SessionReportsCog(commands.Cog):
         if channel is None:
             return "I can't find the channel that session was posted in."
         old_ids, story = [], None
-        if record.get("message_id") and str(record["message_id"]).isdigit():
-            old_ids.append(int(record["message_id"]))
+        if message_id_of(record.get("message_id")):
+            old_ids.append(message_id_of(record["message_id"]))
         with connect() as conn:
             prow = conn.execute("SELECT * FROM session_potd WHERE session_id=?", (sid,)).fetchone()
-        if prow and prow["message_id"] and str(prow["message_id"]).isdigit():
-            old_ids.append(int(prow["message_id"]))
+        if prow and message_id_of(prow["message_id"]):
+            old_ids.append(message_id_of(prow["message_id"]))
         # the nutshell: its id is saved from now on; older ones are found just after the recap
-        saved = get_setting(gid, f"aisummary:{sid}")
-        nutshell_ids = [int(saved)] if saved and saved.isdigit() else []
+        saved = message_id_of(get_setting(gid, f"aisummary:{sid}"))
+        nutshell_ids = [saved] if saved else []
         if not nutshell_ids and old_ids:
             try:
                 async for m in channel.history(after=discord.Object(old_ids[0] - 1), limit=25, oldest_first=True):
@@ -1000,7 +1052,7 @@ class SessionReportsCog(commands.Cog):
                         nutshell_ids.append(m.id)
                         story = m.embeds[0].description
             except discord.HTTPException:
-                pass
+                log.warning("Couldn't search #%s for the old nutshell (needs Read Message History)", channel)
         for mid in nutshell_ids:
             if story is None:
                 try:
@@ -1027,7 +1079,9 @@ class SessionReportsCog(commands.Cog):
             potd.save(gid, sid, result, prow["discord_id"], str(pm.id), prow["posted_at"])
         # nutshell
         await self.send_ai_summary(guild, channel, record, story=story)
-        return f"Re-posted session #{sid} in {channel.mention}."
+        note = "" if nutshell_ids else (" I couldn't find the old nutshell to delete it (give me Read Message History "
+                                        "in that channel, or delete it by hand).")
+        return f"Re-posted session #{sid} in {channel.mention}.{note}"
 
     @app_commands.command(name="repostrecap", description="Manager: delete and re-post the latest session recap with the current design")
     @app_commands.guild_only()
@@ -1045,14 +1099,15 @@ class SessionReportsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        """One time after this update: re-post the latest session (if it was in the last day) in the new design."""
+        """One time after this update: re-post the latest session (if it ended in the last 2 days) in the new design."""
         for guild in self.bot.guilds:
             gid = str(guild.id)
-            if get_setting(gid, "repost:design_v2"):
+            # v3: the v2 run mistook a saved marker for the old nutshell's id, so it left that post behind
+            if get_setting(gid, "repost:design_v3"):
                 continue
-            set_setting(gid, "repost:design_v2", "1")
+            set_setting(gid, "repost:design_v3", "1")
             record = latest_posted(gid)
-            if record and time.time() - (record.get("ended_at") or 0) < 36 * 3600:
+            if record and time.time() - (record.get("ended_at") or 0) < 48 * 3600:
                 try:
                     log.info("%s", await self.repost_session(guild, record))
                 except Exception:

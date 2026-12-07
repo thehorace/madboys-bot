@@ -371,3 +371,28 @@ def render_card(state: dict, info: dict[str, dict], tz=None, when: Optional[floa
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
     return buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+#  Team lineups (pitch graphics after the draft)
+# --------------------------------------------------------------------------- #
+LINEUP_FORMATION = "4-3-3"
+
+
+def team_lineup(guild_id: str, state: dict, team_index: int, club_name: str,
+                formation: str = LINEUP_FORMATION) -> dict[str, Optional[str]]:
+    """{slot: name or None}: drafted players placed by their builds and recent positions; guests fill
+    whatever is left; empty slots are for AI players."""
+    from cogs.lineup import FORMATIONS, get_all_prefs, suggest_lineup
+    from position_history import get_all_recent
+    slots = FORMATIONS[formation]
+    team = [pid for _, pid in teams(state)[team_index]]
+    members = [p for p in team if not p.startswith("guest:")]
+    plan = suggest_lineup(slots, get_all_prefs(str(guild_id)),
+                          get_all_recent(str(guild_id), club_name, limit_per_player=10), members) if members else {}
+    placed = {s: state["names"].get(p, p) for s, p in plan.items() if p}
+    leftovers = [state["names"].get(p, p) for p in team if p not in set(plan.values())]
+    for slot in reversed(slots):  # guests (and anyone auto-pick couldn't place) fill the gaps, attack first
+        if slot not in placed and leftovers:
+            placed[slot] = leftovers.pop(0)
+    return {s: placed.get(s) for s in slots}

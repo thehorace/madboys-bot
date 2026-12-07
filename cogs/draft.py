@@ -489,6 +489,28 @@ class DraftCog(commands.Cog):
             await channel.send(embed=embed, file=discord.File(io.BytesIO(png), "draft.png"), allowed_mentions=NONE)
         except Exception:
             log.exception("Draft results failed for draft %s", d["id"])
+            return
+        await self.post_lineups(channel, d)
+
+    async def post_lineups(self, channel, d: dict):
+        """Each team on a pitch, placed by builds and recent positions (empty spots = AI players)."""
+        from clubs import club_name
+        from pitch import render_lineup
+        s = d["state"]
+        try:
+            files = []
+            for t in (0, 1):
+                plan = await asyncio.to_thread(D.team_lineup, d["guild_id"], s, t, club_name())
+                cap = _name(s, s["captains"][t])
+                png = await asyncio.to_thread(render_lineup, D.LINEUP_FORMATION, plan, f"TEAM {cap.upper()} • {D.LINEUP_FORMATION}")
+                if png:
+                    files.append(discord.File(png, f"team-{t + 1}.png"))
+            if files:
+                await channel.send("📋 **Draft lineups** — placed by everyone's builds and recent positions "
+                                   "(empty spots are AI). Just a suggestion, swap it around in-game!",
+                                   files=files, allowed_mentions=NONE)
+        except Exception:
+            log.exception("Draft lineups failed for draft %s", d["id"])
 
 
 async def setup(bot: commands.Bot):

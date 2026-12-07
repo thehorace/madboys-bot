@@ -50,6 +50,39 @@ def next_session_post(gid, now=None):
     return None
 
 
+PERMISSION_LABELS = {"view_channel": "View Channel", "send_messages": "Send Messages", "embed_links": "Embed Links",
+                     "attach_files": "Attach Files", "read_message_history": "Read Message History",
+                     "mention_everyone": "Mention @everyone"}
+
+
+def permission_report(bot, guild) -> list[tuple[str, object, list[str]]]:
+    """[(what it's for, channel or None, missing permission names)] for every channel the bot posts in."""
+    from cogs.session_reports import report_settings
+    from cogs.sessions import session_settings, signup_channel_id
+    gid = str(guild.id)
+    basic = ["view_channel", "send_messages", "embed_links", "attach_files", "read_message_history"]
+    wanted = [("Sign-ups", signup_channel_id(guild), basic),
+              ("Final list & predictions", session_settings(gid)["final_channel_id"], basic + ["mention_everyone"]),
+              ("Session recaps & awards", report_settings(gid)["channel"], basic)]
+    tracker = bot.get_cog("MatchdayCog")
+    if tracker:
+        wanted.append(("Match results", tracker.channel_id_for(gid), basic))
+    out, seen = [], set()
+    for label, cid, need in wanted:
+        if not cid:
+            continue
+        channel = guild.get_channel(int(cid))
+        if channel is None:
+            out.append((label, None, ["channel not found"]))
+            continue
+        perms = channel.permissions_for(guild.me)
+        missing = [PERMISSION_LABELS[p] for p in need if not getattr(perms, p, False)]
+        if (label, channel.id) not in seen:
+            seen.add((label, channel.id))
+            out.append((label, channel, missing))
+    return out
+
+
 def status_embed(bot, gid):
     from cogs.patchnotes import patch_settings
     from cogs.session_reports import report_settings
@@ -238,6 +271,13 @@ class OperationsCog(commands.Cog):
     async def check_settings(self, guild):
         """Settings that look wrong (relay URL/key, database location, channel IDs) -> one private alert."""
         problems = settings_problems(guild, getattr(self.bot, "ea", None), DB_PATH)
+        try:
+            for label, channel, missing in permission_report(self.bot, guild):
+                if missing:
+                    where = f"#{channel.name}" if channel else "its channel"
+                    problems.append(f"{label} ({where}) is missing: {', '.join(missing)}")
+        except Exception:
+            log.exception("Permission check failed")
         await self.health(str(guild.id), "Bot settings", "\n".join(f"• {p}" for p in problems) if problems else None)
 
     async def announce_version(self, guild_id: str):
@@ -317,6 +357,24 @@ class OperationsCog(commands.Cog):
             await interaction.response.send_message("This report is private.", ephemeral=True)
             return
         await interaction.response.send_message(embed=status_embed(self.bot, str(interaction.guild_id)), ephemeral=True)
+
+    @maintenance.command(name="botcheck", description="Private: check the bot has the permissions it needs in every channel")
+    async def botcheck(self, interaction: discord.Interaction):
+        from cogs.usage import can_view
+        if not can_view(interaction.user, interaction.guild):
+            await interaction.response.send_message("This check is private.", ephemeral=True)
+            return
+        report = permission_report(self.bot, interaction.guild)
+        e = discord.Embed(title="🩺 Bot check", colour=0x2ECC71 if not any(m for _, _, m in report) else 0xE74C3C)
+        for label, channel, missing in report:
+            where = channel.mention if channel else "(channel not found)"
+            e.add_field(name=("✅ " if not missing else "❌ ") + label,
+                        value=where + ("" if not missing else "\nMissing: **" + ", ".join(missing) + "**"), inline=False)
+        if not report:
+            e.description = "No posting channels are set up yet."
+        e.add_field(name="Version", value=version_line(), inline=False)
+        e.set_footer(text="Fix: Server Settings → Roles (or the channel's Permissions) → the bot's role")
+        await interaction.response.send_message(embed=e, ephemeral=True)
 
     @maintenance.command(name="backup", description="Private: create and download a checked database backup")
     async def backup(self, interaction: discord.Interaction):

@@ -48,6 +48,7 @@ HELP_SECTIONS = [
     ("🎮 Sessions", [
         ("/session create", "Post a 'who's on tonight?' sign-up"),
         ("/draft", "Captains' draft: 2 captains pick teams from tonight's players"),
+        ("/predictions", "This month's predictions table (they open an hour before each session)"),
         ("/session list", "Upcoming sessions and sign-ups"),
         ("/session cancel", "Manager: cancel the next upcoming session"),
         ("/session skip", "Admin: skip today's daily session"),

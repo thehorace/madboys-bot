@@ -229,6 +229,10 @@ class BadgesCog(commands.Cog):
                 if member:
                     await self.apply_nickname(member)
         if lines:
+            import night_awards
+            if await asyncio.to_thread(night_awards.in_session, gid):
+                await asyncio.to_thread(night_awards.queue, gid, "badge", lines)   # goes in tonight's awards post
+                return
             channel = await self._channel(guild)
             if channel:
                 try:

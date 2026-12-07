@@ -139,9 +139,12 @@ class DraftFlowTests(Base):
         await self.cog.make_pick(last, None)
         self.assertIn("Done", last.response.edit_message.await_args.kwargs["embed"].title)
         self.assertEqual(D.get(self.draft_id)["state"]["phase"], "done")
-        sent = self.channel.send.await_args.kwargs
-        self.assertEqual(sent["file"].filename, "draft.png")
-        self.assertEqual(sent["embed"].title, "📋 Draft results")
+        calls = [c.kwargs for c in self.channel.send.await_args_list]
+        results = next(c for c in calls if "file" in c)
+        self.assertEqual(results["file"].filename, "draft.png")
+        self.assertEqual(results["embed"].title, "📋 Draft results")
+        lineups = calls[-1]
+        self.assertEqual([f.filename for f in lineups["files"]], ["team-1.png", "team-2.png"])
 
     async def test_timer_auto_picks_when_time_runs_out(self):
         d = D.get(self.draft_id)
