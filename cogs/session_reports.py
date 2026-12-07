@@ -248,22 +248,34 @@ def standout(players, stat, label, emoji):
     return f"{emoji} **{who}** — {best} {label[:-1] if best == 1 else label}"
 
 
+def form_line(rows, limit=20):
+    """One coloured square per game, in order: 🟩 win, 🟨 draw, 🟥 loss."""
+    squares = {'W': '🟩', 'D': '🟨', 'L': '🟥'}
+    line = ''.join(squares.get(r['result'], '⬜') for r in rows[-limit:])
+    return line + (f" +{len(rows) - limit}" if len(rows) > limit else '')
+
+
 def compact_recap(record, rows):
     players = json.loads(record['players'])
     count = actual_player_count(players)
     completed = record['outcome'] == 'completed'
+    scored, conceded = sum(r['our_goals'] for r in rows), sum(r['opp_goals'] for r in rows)
     embed = discord.Embed(title='🏁 Session recap' if completed else f"Session {record['outcome']}", colour=CLUB_COLOUR,
-        description=f"<t:{record['starts_at']}:D>\n\n**{result_words(rows)}**\n"
-                    f"{len(rows)} {'match' if len(rows) == 1 else 'matches'} · {count} {'player' if count == 1 else 'players'}\n"
-                    f"⚽ **{sum(r['our_goals'] for r in rows)}** goals scored · **{sum(r['opp_goals'] for r in rows)}** conceded")
+        description=f"<t:{record['starts_at']}:D> · {len(rows)} {'match' if len(rows) == 1 else 'matches'} · "
+                    f"{count} {'player' if count == 1 else 'players'}\n\n"
+                    f"## {result_words(rows)}\n"
+                    f"⚽ **{scored}** scored · **{conceded}** conceded\n"
+                    + (f"{form_line(rows)}" if rows else ''))
     for cid in sorted({r['club_id'] for r in rows}):
         games = [r for r in rows if r['club_id'] == cid]
         squad = [p for p in players if p.get('club_id', CLUB_ID) == cid]
-        highlights = [standout(squad,'goals','goals','⚽'), standout(squad,'assists','assists','🎯')]
-        lines = [f"**{len(games)} {'match' if len(games) == 1 else 'matches'}** · {result_words(games)}",
+        highlights = [h for h in (standout(squad,'goals','goals','⚽'), standout(squad,'assists','assists','🎯')) if h]
+        lines = [f"**{result_words(games)}**",
                  f"{sum(r['our_goals'] for r in games)} scored · {sum(r['opp_goals'] for r in games)} conceded"]
-        lines += [''] + [h for h in highlights if h] if any(highlights) else []
-        embed.add_field(name=f"🛡️ {club_for(cid)['name']}", value='\n'.join(lines), inline=False)
+        if highlights:
+            lines += [''] + highlights
+        embed.add_field(name=f"🛡️ {club_for(cid)['name']} · {len(games)} {'match' if len(games) == 1 else 'matches'}",
+                        value='\n'.join(lines) + '\n\u200b', inline=False)
     embed.set_footer(text=f"Session #{record['session_id']} • Full results and squad stats below • EA recorded matches")
     if record.get('guild_id') and get_setting(record['guild_id'], f"session:updated:{record['session_id']}"):
         embed.set_footer(text=embed.footer.text + ' • Updated with late EA results')
@@ -583,6 +595,31 @@ class HistoryView(PrivateSessionView):
         await interaction.followup.send(text, ephemeral=True)
 
 
+async def potd_message(gid, result, total):
+    """(embed, file, discord id) for a Player of the Day post."""
+    import potd
+    from cogs.sessions import _tz
+    winner = result["winner"]
+    links = get_all_links(gid)
+    did = next((d for d, n in links.items() if n.casefold() == winner["name"].casefold()), None)
+    png = await asyncio.to_thread(potd.render_card, result, _tz(gid), total)
+    who = f"<@{did}>" if did else f"**{display_name(winner['name'])}**"
+    embed = discord.Embed(colour=0xF1C40F, description=(
+        f"🌟 {who} is **Player of the Day**!\n"
+        f"**{winner['rating']:.1f}** average rating · **{winner['goals']}** goals · **{winner['assists']}** assists "
+        f"in {winner['games']} game{'s' if winner['games'] != 1 else ''}"))
+    embed.set_image(url="attachment://player-of-the-day.png")
+    return embed, discord.File(io.BytesIO(png), "player-of-the-day.png"), did
+
+
+def latest_posted(gid):
+    """The newest completed session whose recap was actually posted."""
+    for record in history(gid):
+        if record.get("outcome") == "completed" and str(record.get("message_id") or "").isdigit():
+            return record
+    return None
+
+
 class SessionReportsCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -874,18 +911,9 @@ class SessionReportsCog(commands.Cog):
                 set_setting(gid, f'potd:pending:{sid}', None)
                 delivery.ack('potd',key)
                 return
-            winner = result["winner"]
-            links = get_all_links(gid)
-            did = next((d for d, n in links.items() if n.casefold() == winner["name"].casefold()), None)
-            total = potd.count_for(gid, winner["name"]) + 1
-            png = await asyncio.to_thread(potd.render_card, result, _tz(gid), total)
-            who = f"<@{did}>" if did else f"**{display_name(winner['name'])}**"
-            embed = discord.Embed(colour=CLUB_COLOUR, description=(
-                f"🌟 {who} is **Player of the Day**! "
-                f"{winner['rating']:.1f} average rating with {winner['goals']}G {winner['assists']}A "
-                f"in {winner['games']} game{'s' if winner['games'] != 1 else ''}."))
-            embed.set_image(url="attachment://player-of-the-day.png")
-            message = await channel.send(embed=embed, file=discord.File(io.BytesIO(png), "player-of-the-day.png"),
+            total = potd.count_for(gid, result["winner"]["name"]) + 1
+            embed, file, did = await potd_message(gid, result, total)
+            message = await channel.send(embed=embed, file=file,
                                          allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
             potd.save(gid, sid, result, did, str(message.id), int(time.time()))
             delivery.ack('potd',key)
@@ -912,28 +940,123 @@ class SessionReportsCog(commands.Cog):
             return
         set_setting(gid, key, "1")   # mark first: one AI call per session, even if posting fails
         try:
-            rows = await asyncio.to_thread(session_matches, record)
-            names = {cid: club_for(cid)["name"] for cid in {r["club_id"] for r in rows}}
-            with connect() as conn:
-                try:
-                    row = conn.execute("SELECT name FROM session_potd WHERE session_id=?", (sid,)).fetchone()
-                except Exception:
-                    row = None
-            summary = session_story.summarise(record, rows, names, row["name"] if row else None)
-            if not summary:
-                return
-            story = await chat.write_text(session_story.INSTRUCTIONS, session_story.text_of(summary))
-            if not story:
-                return
-            from cogs.sessions import _tz
-            png = await asyncio.to_thread(session_story.render_card, summary, _tz(gid))
-            embed = discord.Embed(title="🎙️ Tonight in a nutshell", description=story[:1500], colour=CLUB_COLOUR)
-            embed.set_footer(text="Written by AI from tonight's stats")
-            # the picture goes on top: an attachment shows above the embed
-            await channel.send(embed=embed, file=discord.File(io.BytesIO(png), "session.png"),
-                               allowed_mentions=discord.AllowedMentions.none())
+            await self.send_ai_summary(guild, channel, record)
         except Exception:
             log.exception("AI session summary failed for session %s", sid)
+
+    async def send_ai_summary(self, guild, channel, record, story=None):
+        """Post the 'Tonight in a nutshell' message: AI text with the session card inside it.
+        `story` reuses text already written (when re-posting). Returns the message, or None."""
+        import session_story
+        from cogs.sessions import _tz
+        gid, sid = str(guild.id), record["session_id"]
+        rows = await asyncio.to_thread(session_matches, record)
+        names = {cid: club_for(cid)["name"] for cid in {r["club_id"] for r in rows}}
+        with connect() as conn:
+            try:
+                row = conn.execute("SELECT name FROM session_potd WHERE session_id=?", (sid,)).fetchone()
+            except Exception:
+                row = None
+        summary = session_story.summarise(record, rows, names, row["name"] if row else None)
+        if not summary:
+            return None
+        if story is None:
+            chat = self.bot.get_cog("ChatCog")
+            story = await chat.write_text(session_story.INSTRUCTIONS, session_story.text_of(summary)) if chat else None
+        if not story:
+            return None
+        png = await asyncio.to_thread(session_story.render_card, summary, _tz(gid))
+        embed = discord.Embed(title="🎙️ Tonight in a nutshell", description=story[:1500], colour=CLUB_COLOUR)
+        embed.set_image(url="attachment://session.png")
+        embed.set_footer(text="Written by AI from tonight's stats")
+        message = await channel.send(embed=embed, file=discord.File(io.BytesIO(png), "session.png"),
+                                     allowed_mentions=discord.AllowedMentions.none())
+        set_setting(gid, f"aisummary:{sid}", str(message.id))
+        return message
+
+    async def repost_session(self, guild, record) -> str:
+        """Delete a session's recap, Player of the Day and nutshell posts and post them again with the
+        current design. The AI text is kept (no new AI call) and Player of the Day isn't counted twice."""
+        import potd
+        gid, sid = str(guild.id), record["session_id"]
+        channel_id = get_setting(gid, f"session:channel:{sid}") or report_settings(gid)["channel"]
+        channel = guild.get_channel(int(channel_id)) if channel_id else None
+        if channel is None:
+            return "I can't find the channel that session was posted in."
+        old_ids, story = [], None
+        if record.get("message_id") and str(record["message_id"]).isdigit():
+            old_ids.append(int(record["message_id"]))
+        with connect() as conn:
+            prow = conn.execute("SELECT * FROM session_potd WHERE session_id=?", (sid,)).fetchone()
+        if prow and prow["message_id"] and str(prow["message_id"]).isdigit():
+            old_ids.append(int(prow["message_id"]))
+        # the nutshell: its id is saved from now on; older ones are found just after the recap
+        saved = get_setting(gid, f"aisummary:{sid}")
+        nutshell_ids = [int(saved)] if saved and saved.isdigit() else []
+        if not nutshell_ids and old_ids:
+            try:
+                async for m in channel.history(after=discord.Object(old_ids[0] - 1), limit=25, oldest_first=True):
+                    if m.author.id == self.bot.user.id and m.embeds and "nutshell" in (m.embeds[0].title or "").lower():
+                        nutshell_ids.append(m.id)
+                        story = m.embeds[0].description
+            except discord.HTTPException:
+                pass
+        for mid in nutshell_ids:
+            if story is None:
+                try:
+                    m = await channel.fetch_message(mid)
+                    story = m.embeds[0].description if m.embeds else None
+                except discord.HTTPException:
+                    pass
+        for mid in old_ids + nutshell_ids:
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.NotFound:
+                pass
+        # recap
+        message = await channel.send(embed=recap_embed(record), view=SummaryView(),
+                                     allowed_mentions=discord.AllowedMentions.none())
+        with connect() as conn:
+            conn.execute("UPDATE session_history SET message_id=? WHERE session_id=?", (str(message.id), sid))
+        # Player of the Day (same winner, same count; no new ping)
+        if prow:
+            result = json.loads(prow["data"])
+            total = potd.count_for(gid, prow["name"])
+            embed, file, did = await potd_message(gid, result, total)
+            pm = await channel.send(embed=embed, file=file, allowed_mentions=discord.AllowedMentions.none())
+            potd.save(gid, sid, result, prow["discord_id"], str(pm.id), prow["posted_at"])
+        # nutshell
+        await self.send_ai_summary(guild, channel, record, story=story)
+        return f"Re-posted session #{sid} in {channel.mention}."
+
+    @app_commands.command(name="repostrecap", description="Manager: delete and re-post the latest session recap with the current design")
+    @app_commands.guild_only()
+    async def repostrecap(self, interaction: discord.Interaction):
+        from utils import is_manager
+        if not is_manager(interaction.user):
+            await interaction.response.send_message("Only managers can re-post recaps.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        record = latest_posted(str(interaction.guild_id))
+        if not record:
+            await interaction.followup.send("No posted session recap to redo.", ephemeral=True)
+            return
+        await interaction.followup.send(await self.repost_session(interaction.guild, record), ephemeral=True)
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        """One time after this update: re-post the latest session (if it was in the last day) in the new design."""
+        for guild in self.bot.guilds:
+            gid = str(guild.id)
+            if get_setting(gid, "repost:design_v2"):
+                continue
+            set_setting(gid, "repost:design_v2", "1")
+            record = latest_posted(gid)
+            if record and time.time() - (record.get("ended_at") or 0) < 36 * 3600:
+                try:
+                    log.info("%s", await self.repost_session(guild, record))
+                except Exception:
+                    log.exception("One-time recap re-post failed")
 
     async def send_personal_summaries(self, guild, now):
         """Retry transient failures per recipient; never replay delivered or old DMs."""

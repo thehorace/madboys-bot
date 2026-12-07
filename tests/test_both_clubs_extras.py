@@ -116,7 +116,8 @@ class SessionStoryTests(BothClubsBase):
         self.assertEqual(chat.write_text.await_count, 1)
         self.assertEqual(channel.send.await_args.kwargs["embed"].description, "Big night lads.")
         self.assertEqual(channel.send.await_args.kwargs["file"].filename, "session.png")   # card on top
-        self.assertEqual(get_setting("10", "aisummary:7"), "1")
+        self.assertTrue(get_setting("10", "aisummary:7"))                      # done; holds the message id
+        self.assertEqual(channel.send.await_args.kwargs["embed"].image.url, "attachment://session.png")
 
         chat.write_text = AsyncMock(return_value=None)                    # AI unavailable: nothing posted
         channel.send.reset_mock()
