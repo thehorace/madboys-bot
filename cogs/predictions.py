@@ -34,7 +34,9 @@ def attendance(session_id: int, guild: discord.Guild) -> dict[str, str]:
 def round_embed(rnd: dict, picked: int = 0) -> discord.Embed:
     closed = rnd["closed"] or time.time() >= rnd["closes_at"]
     e = discord.Embed(title="🔮 Predictions" + (" — closed" if closed else ""), colour=COLOUR)
-    if closed:
+    if rnd.get("session_cancelled"):
+        e.description = "The session was cancelled."
+    elif closed:
         e.description = f"Locked at kick-off · **{picked}** {'person' if picked == 1 else 'people'} predicted. Results after the session!"
     else:
         e.description = (f"Kick-off <t:{rnd['closes_at']}:R>. Pick below, change your mind as often as you like "
@@ -129,13 +131,18 @@ class PredictionsCog(commands.Cog):
         guild = self.bot.get_guild(int(s["guild_id"]))
         if guild is None:
             return
-        players = await asyncio.to_thread(attendance, s["id"], guild)
         cid = session_settings(s["guild_id"])["final_channel_id"] or s["channel_id"]
         channel = guild.get_channel(int(cid))
-        await asyncio.to_thread(P.create_round, s["id"], s["guild_id"], cid, s["starts_at"], players)
         if channel is None:
             return
+        players = await asyncio.to_thread(attendance, s["id"], guild)
+        await asyncio.to_thread(P.create_round, s["id"], s["guild_id"], cid, s["starts_at"], players)
         rnd = await asyncio.to_thread(P.get_round, s["id"])
+        if rnd["message_id"] or rnd["closed"]:
+            return
+        # An unpublished round may be retried after the channel, roster or kick-off changed.
+        await asyncio.to_thread(P.update_round, s["id"], channel_id=str(cid), closes_at=s["starts_at"], players=players)
+        rnd.update(channel_id=str(cid), closes_at=s["starts_at"], players=players)
         try:
             msg = await channel.send(
                 f"@everyone 🔮 Kick-off <t:{s['starts_at']}:R>! Predictions are open — who's scoring tonight?",
@@ -153,23 +160,25 @@ class PredictionsCog(commands.Cog):
         """Keep the player menus in step with the sheet, and lock the round at kick-off."""
         guild = self.bot.get_guild(int(rnd["guild_id"]))
         channel = guild.get_channel(int(rnd["channel_id"])) if guild else None
+        kickoff = rnd.get("session_kickoff") or rnd["closes_at"]
+        closed = rnd.get("session_cancelled") or time.time() >= kickoff
         if channel is None or not rnd.get("message_id"):
-            if time.time() >= rnd["closes_at"]:
+            if closed:
                 await asyncio.to_thread(P.update_round, rnd["session_id"], closed=1)
             return
-        picked = len(await asyncio.to_thread(P.picks, rnd["session_id"]))
         message = channel.get_partial_message(int(rnd["message_id"]))
         try:
-            if time.time() >= rnd["closes_at"]:
-                await asyncio.to_thread(P.update_round, rnd["session_id"], closed=1)
-                rnd["closed"] = 1
-                await message.edit(embed=round_embed(rnd, picked), view=None)
+            if closed:
+                picked = len(await asyncio.to_thread(P.picks, rnd["session_id"]))
+                await message.edit(embed=round_embed({**rnd, "closed": 1, "closes_at": kickoff}, picked), view=None)
+                await asyncio.to_thread(P.update_round, rnd["session_id"], closed=1, closes_at=kickoff)
                 return
             players = await asyncio.to_thread(attendance, rnd["session_id"], guild)
-            if players != rnd["players"]:
-                await asyncio.to_thread(P.update_round, rnd["session_id"], players=players)
-                rnd["players"] = players
-                await message.edit(embed=round_embed(rnd, picked), view=PredictionView(rnd))
+            if players != rnd["players"] or kickoff != rnd["closes_at"]:
+                picked = len(await asyncio.to_thread(P.picks, rnd["session_id"]))
+                updated = {**rnd, "players": players, "closes_at": kickoff}
+                await message.edit(embed=round_embed(updated, picked), view=PredictionView(updated))
+                await asyncio.to_thread(P.update_round, rnd["session_id"], players=players, closes_at=kickoff)
         except discord.NotFound:
             await asyncio.to_thread(P.update_round, rnd["session_id"], closed=1)
         except discord.HTTPException:

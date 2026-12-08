@@ -80,8 +80,9 @@ class NightAwardsTests(Base):
 
 class PredictionTests(Base):
     def round(self, closes_in=600):
-        sid = add_session(int(time.time()) + closes_in, ended=False)
-        P.create_round(sid, "10", "5", int(time.time()) + closes_in, {"42": "Fauz", "43": "Ali"})
+        kickoff = int(time.time()) + closes_in
+        sid = add_session(kickoff, ended=False)
+        P.create_round(sid, "10", "5", kickoff, {"42": "Fauz", "43": "Ali"})
         return P.get_round(sid)
 
     async def test_picks_lock_at_kick_off_and_check_answers(self):
@@ -96,6 +97,38 @@ class PredictionTests(Base):
             P.pick(rnd, "1", "wins", "12")
         with self.assertRaises(ValueError):
             P.pick(rnd, "1", "scorer", "42", now=rnd["closes_at"])       # kick-off
+
+    async def test_stale_menu_obeys_updated_roster_kickoff_and_cancel(self):
+        rnd = self.round()
+        sid = rnd["session_id"]
+        P.update_round(sid, players={"43": "Ali"})
+        with self.assertRaises(ValueError):
+            P.pick(rnd, "1", "scorer", "42")
+        with connect() as conn:
+            conn.execute("UPDATE sessions SET starts_at=? WHERE id=?", (rnd["closes_at"] + 600, sid))
+        P.pick(rnd, "1", "wins", "3", now=rnd["closes_at"])
+        with connect() as conn:
+            conn.execute("UPDATE sessions SET cancelled=1 WHERE id=?", (sid,))
+        with self.assertRaises(ValueError):
+            P.pick(rnd, "1", "wins", "4", now=rnd["closes_at"])
+        self.assertEqual(P.picks(sid), {"1": {"wins": "3"}})
+
+    async def test_prediction_post_failure_can_retry(self):
+        from cogs.predictions import PredictionsCog
+
+        sid = add_session(int(time.time()) + 3000, ended=False)
+        error = discord.HTTPException(SimpleNamespace(status=500, reason="Server error"), "try again")
+        channel = SimpleNamespace(send=AsyncMock(side_effect=[error, SimpleNamespace(id=777)]))
+        guild = SimpleNamespace(id=10, get_channel=lambda _: channel)
+        cog = object.__new__(PredictionsCog)
+        cog.bot = SimpleNamespace(get_guild=lambda _: guild)
+        with patch("cogs.operations.report_health", new=AsyncMock()):
+            await cog.open_round(P.sessions_to_open()[0])
+            self.assertIsNone(P.get_round(sid)["message_id"])
+            await cog.open_round(P.sessions_to_open()[0])
+        self.assertEqual(P.get_round(sid)["message_id"], "777")
+        self.assertEqual(P.sessions_to_open(), [])
+        self.assertEqual(channel.send.await_count, 2)
 
     async def test_scoring_and_monthly_table(self):
         rnd = self.round()

@@ -71,20 +71,25 @@ def round_by_message(message_id: int) -> Optional[dict]:
 
 
 def sessions_to_open(now: Optional[float] = None) -> list[dict]:
-    """Sessions kicking off within the next hour that don't have a predictions round yet."""
+    """Sessions kicking off within the next hour without a published predictions round."""
     ensure_schema()
     now = int(now or time.time())
     with connect() as conn:
         return [dict(r) for r in conn.execute(
             """SELECT * FROM sessions s WHERE cancelled=0 AND message_id IS NOT NULL AND starts_at>? AND starts_at<=?
-               AND NOT EXISTS (SELECT 1 FROM prediction_rounds p WHERE p.session_id=s.id)""",
+               AND NOT EXISTS (SELECT 1 FROM prediction_rounds p WHERE p.session_id=s.id
+                               AND (p.message_id IS NOT NULL OR p.closed=1))""",
             (now, now + OPEN_MINUTES * 60))]
 
 
 def open_rounds(now: Optional[float] = None) -> list[dict]:
     ensure_schema()
     with connect() as conn:
-        return [_round(r) for r in conn.execute("SELECT * FROM prediction_rounds WHERE closed=0")]
+        return [_round(r) for r in conn.execute(
+            """SELECT p.*, s.starts_at AS session_kickoff, COALESCE(s.cancelled,1) AS session_cancelled
+               FROM prediction_rounds p LEFT JOIN sessions s ON s.id=p.session_id
+               WHERE p.closed=0"""
+        )]
 
 
 def create_round(session_id: int, guild_id: str, channel_id: str, closes_at: int, players: dict[str, str]):
@@ -105,15 +110,23 @@ def update_round(session_id: int, **fields):
 
 
 def pick(rnd: dict, discord_id: str, question: str, answer: str, now: Optional[float] = None):
-    if rnd["closed"] or (now or time.time()) >= rnd["closes_at"]:
-        raise ValueError("Predictions closed at kick-off.")
     if question not in QUESTIONS:
         raise ValueError("Unknown question.")
     if question == "wins" and answer not in WIN_OPTIONS:
         raise ValueError("Pick a number of wins.")
-    if question in ("scorer", "potd") and answer not in rnd["players"]:
-        raise ValueError("That player isn't on tonight's sheet.")
     with connect() as conn:
+        # Lock before checking current state so a stale menu cannot save after a close or reschedule.
+        conn.execute("BEGIN IMMEDIATE")
+        state = conn.execute(
+            """SELECT p.closed, p.players, s.starts_at, s.cancelled FROM prediction_rounds p
+               JOIN sessions s ON s.id=p.session_id WHERE p.session_id=?""",
+            (rnd["session_id"],),
+        ).fetchone()
+        current_time = time.time() if now is None else now
+        if not state or state["closed"] or state["cancelled"] or current_time >= state["starts_at"]:
+            raise ValueError("Predictions are closed.")
+        if question in ("scorer", "potd") and answer not in json.loads(state["players"]):
+            raise ValueError("That player isn't on tonight's sheet.")
         conn.execute("INSERT INTO prediction_picks VALUES (?,?,?,?) ON CONFLICT(session_id, discord_id, question) "
                      "DO UPDATE SET answer=excluded.answer", (rnd["session_id"], str(discord_id), question, answer))
 
@@ -204,16 +217,26 @@ def leaderboard(guild_id: str, since: int) -> list[tuple[str, int, int]]:
     """[(discord id, points, rounds played)] for rounds scored since `since`."""
     ensure_schema()
     with connect() as conn:
-        rounds = [_round(r) for r in conn.execute(
-            "SELECT * FROM prediction_rounds WHERE guild_id=? AND actual IS NOT NULL AND closes_at>=?",
-            (str(guild_id), since))]
+        rows = conn.execute(
+            """SELECT r.session_id, r.actual, p.discord_id, p.question, p.answer
+               FROM prediction_rounds r JOIN prediction_picks p ON p.session_id=r.session_id
+               WHERE r.guild_id=? AND r.actual IS NOT NULL AND r.closes_at>=?
+               ORDER BY r.session_id, p.discord_id""",
+            (str(guild_id), since),
+        ).fetchall()
     totals: dict[str, list[int]] = {}
-    for rnd in rounds:
-        for did, answers in picks(rnd["session_id"]).items():
-            t = totals.setdefault(did, [0, 0])
-            t[0] += points_for(answers, rnd["actual"])[0]
-            t[1] += 1
-    return sorted(((d, p, n) for d, (p, n) in totals.items()), key=lambda x: (-x[1], x[2]))
+    actuals = {}
+    entries = {}
+    for row in rows:
+        sid, did = row["session_id"], row["discord_id"]
+        if sid not in actuals:
+            actuals[sid] = json.loads(row["actual"])
+        entries.setdefault((sid, did), {})[row["question"]] = row["answer"]
+    for (sid, did), answers in entries.items():
+        total = totals.setdefault(did, [0, 0])
+        total[0] += points_for(answers, actuals[sid])[0]
+        total[1] += 1
+    return sorted(((d, p, n) for d, (p, n) in totals.items()), key=lambda x: (-x[1], x[2], x[0]))
 
 
 def month_start(tz) -> int:
