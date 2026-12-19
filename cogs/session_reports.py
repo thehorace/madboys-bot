@@ -994,8 +994,8 @@ class SessionReportsCog(commands.Cog):
         return message
 
     async def post_night_awards(self, guild, channel, record):
-        """One 'Tonight's awards' post: badges/milestones/records saved during the session, who's on fire,
-        rivalries and predictions. Once per session; skipped when there's nothing to say."""
+        """One 'Tonight's awards' post: badges/milestones/records saved during the session, who's on fire
+        and rivalries; then the predictions results post. Once per session; skipped when there's nothing to say."""
         import night_awards
         gid, sid = str(guild.id), record["session_id"]
         key = f"nightawards:{sid}"
@@ -1013,18 +1013,19 @@ class SessionReportsCog(commands.Cog):
             queued = await asyncio.to_thread(night_awards.take, gid)
             fire = await asyncio.to_thread(night_awards.on_fire, players, club_ids)
             rivals = await asyncio.to_thread(night_awards.rivalries, rows, club_ids)
-            preds = []
-            pred_cog = self.bot.get_cog("PredictionsCog")
-            if pred_cog is not None:
-                try:
-                    preds = await pred_cog.score_session(guild, record, rows)
-                except Exception:
-                    log.exception("Scoring predictions failed for session %s", sid)
-            embed = night_awards.build_embed(queued, fire, rivals, preds)
+            embed = night_awards.build_embed(queued, fire, rivals, [])
             if embed is not None:
                 await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             log.exception("Night awards failed for session %s", sid)
+        # Predictions get their own results post in #general (where they were made), not the awards post.
+        pred_cog = self.bot.get_cog("PredictionsCog")
+        if pred_cog is not None:
+            try:
+                rows = await asyncio.to_thread(session_matches, record)
+                await pred_cog.post_results(guild, record, rows)
+            except Exception:
+                log.exception("Prediction results failed for session %s", sid)
 
     async def repost_session(self, guild, record) -> str:
         """Delete a session's recap, Player of the Day and nutshell posts and post them again with the

@@ -59,10 +59,12 @@ def permission_report(bot, guild) -> list[tuple[str, object, list[str]]]:
     """[(what it's for, channel or None, missing permission names)] for every channel the bot posts in."""
     from cogs.session_reports import report_settings
     from cogs.sessions import session_settings, signup_channel_id
+    from cogs.predictions import predictions_channel_id
     gid = str(guild.id)
     basic = ["view_channel", "send_messages", "embed_links", "attach_files", "read_message_history"]
     wanted = [("Sign-ups", signup_channel_id(guild), basic),
-              ("Final list & predictions", session_settings(gid)["final_channel_id"], basic + ["mention_everyone"]),
+              ("Final list", session_settings(gid)["final_channel_id"], basic + ["mention_everyone"]),
+              ("Predictions", predictions_channel_id(guild), basic + ["mention_everyone"]),
               ("Session recaps & awards", report_settings(gid)["channel"], basic)]
     tracker = bot.get_cog("MatchdayCog")
     if tracker:

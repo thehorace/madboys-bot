@@ -543,6 +543,11 @@ TOOL_DECLARATIONS = [{"functionDeclarations": [
          "player": {"type": "STRING", "description": "Optional: one player's EA name"},
          "last": {"type": "NUMBER", "description": "How many recent games count as current form (default 5)"},
          "days": _days, "club": _club}}},
+    {"name": "get_predictions",
+     "description": "Tonight's predictions game (or the latest one): the asker's own picks, everyone's picks once "
+                    "they lock at kick-off, and after the session the answers, points, who was spot on and who was "
+                    "closest. Use for 'what are my predictions', 'what did I predict', 'who predicted what', "
+                    "'who won the predictions', 'who was closest'."},   # no parameters: Gemini rejects an empty OBJECT
     {"name": "get_session_summary",
      "description": "A finished session (a night of games): every result, each player's numbers and Player of the Day. "
                     "Use for 'how was last night / yesterday / tonight', 'session in a nutshell', 'who stood out tonight'. "
@@ -591,6 +596,8 @@ def _system_prompt(club_name, asker, asker_ea, catalogue):
         "You can't draw anything else (no logos, kits or AI art). "
         "Private screens, admin tools, settings and actions must be opened or used with their original commands. "
         "Never claim to have run a slash command or changed anything. "
+        "For anything about predictions (my picks, who predicted what, who won or was closest), call "
+        "get_predictions and answer from it; don't just point to /predictions. "
         "Stats only cover matches the bot has recorded. "
         f"{me} If they say 'me' or 'I', use their EA name. "
         f"Today is {datetime.now(timezone.utc):%Y-%m-%d}.\n\n"
@@ -753,11 +760,13 @@ class ChatCog(commands.Cog):
 
         try:
             async with asyncio.timeout(25):
-                status, reply = await self._generate_reply(body, club, GEMINI_MODEL, guild_id, asker_ea, catalogue, lookups)
+                status, reply = await self._generate_reply(body, club, GEMINI_MODEL, guild_id, asker_ea, catalogue, lookups,
+                                                           asker_id=str(message.author.id))
                 if (status == 404 or status == 429 or 500 <= status < 600) and (
                     GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL
                 ):
-                    status, reply = await self._generate_reply(body, club, GEMINI_FALLBACK_MODEL, guild_id, asker_ea, catalogue, lookups)
+                    status, reply = await self._generate_reply(body, club, GEMINI_FALLBACK_MODEL, guild_id, asker_ea, catalogue,
+                                                               lookups, asker_id=str(message.author.id))
         except TimeoutError:
             self.api_status = "Chat request timed out"
             status, reply = 503, None
@@ -772,7 +781,7 @@ class ChatCog(commands.Cog):
             return AI_REJECTED
         return AI_DOWN
 
-    async def _generate_reply(self, body, club, model, guild_id, asker_ea, catalogue, lookups):
+    async def _generate_reply(self, body, club, model, guild_id, asker_ea, catalogue, lookups, asker_id=None):
         club_id = club["club_id"]
         # Start the fallback from plain chat history so it never receives another model's signatures.
         contents = list(body["contents"])
@@ -822,6 +831,12 @@ class ChatCog(commands.Cog):
                             screen = await show_feature(self.bot, guild_id, club, feature, asker_ea=asker_ea, **params)
                             return 200, FeatureReply(command, screen)
                         result = {"error": "That report is unavailable in this context. Use the registered slash commands."}
+                    elif name == "get_predictions":
+                        if guild_id:
+                            import predictions as P
+                            result = await asyncio.to_thread(P.chat_lookup, guild_id, asker_id)
+                        else:
+                            result = {"error": "Predictions are only available in the server."}
                     elif name == "get_session_summary":
                         if guild_id:
                             result, summary = await asyncio.to_thread(session_summary_data, guild_id,

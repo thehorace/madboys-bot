@@ -175,6 +175,75 @@ class PredictionTests(Base):
         self.assertIsInstance(PredictionView(rnd).wins, discord.ui.Select)
 
 
+    async def test_menu_lists_sheet_first_then_rest_of_squad(self):
+        from cogs.predictions import attendance
+        sid = add_session(int(time.time()) + 3000, ended=False)
+        with connect() as conn:
+            conn.execute("INSERT INTO session_rsvps (session_id,discord_id,status,updated_at) VALUES (?, '42', 'yes', 'x')", (sid,))
+            conn.execute("INSERT INTO session_rsvps (session_id,discord_id,status,updated_at) VALUES (?, '45', 'no', 'x')", (sid,))
+        names = {42: "Fauz", 43: "Zed", 44: "Ali", 45: "Out"}
+        guild = SimpleNamespace(id=10, get_member=lambda i: SimpleNamespace(display_name=names[i], bot=False)
+                                if i in names else None)
+        with patch("cogs.link.get_all_links", return_value={"43": "zed", "44": "ali", "45": "out", "42": "fauz"}):
+            self.assertEqual(attendance(sid, guild), {"42": "Fauz", "44": "Ali", "43": "Zed"})
+
+    async def test_predictions_go_to_general(self):
+        from cogs.predictions import predictions_channel_id
+        general = SimpleNamespace(id=55, name="general")
+        guild = SimpleNamespace(id=10, text_channels=[SimpleNamespace(id=54, name="announcements"), general],
+                                get_channel=lambda c: None)
+        self.assertEqual(predictions_channel_id(guild), "55")
+
+    async def test_results_post_shows_everyones_picks_and_closest(self):
+        from cogs.predictions import results_embed
+        rnd = self.round()
+        sid = rnd["session_id"]
+        P.pick(rnd, "1", "scorer", "42"); P.pick(rnd, "1", "wins", "2")
+        P.pick(rnd, "2", "potd", "43"); P.pick(rnd, "2", "wins", "6")
+        P.pick(rnd, "3", "wins", "7")
+        record = {"players": json.dumps([{"name": "Fauz", "goals": 3}, {"name": "Ali", "goals": 1}])}
+        actual = P.actual_from(record, [{"result": "W"}] * 4, {"42": "Fauz", "43": "Ali"}, "43", "Ali")
+        P.score(sid, actual)
+        b = P.breakdown(sid)
+        self.assertEqual((b["scorer_right"], b["potd_right"], b["wins_exact"]), (["1"], ["2"], []))
+        self.assertEqual((b["wins_closest"], b["wins_closest_off"]), (["1", "2"], 2))
+        e = results_embed(b)
+        text = "\n".join(f.value for f in e.fields)
+        self.assertIn("Wins closest: <@1>, <@2> (off by 2)", text)
+        self.assertIn("<@3> **0 pts** — ✅ 7 (off by 3)", text)
+        self.assertIn("⚽ Fauz ✅", text)
+
+    async def test_chat_lookup_hides_others_until_kick_off(self):
+        rnd = self.round()
+        P.pick(rnd, "1", "scorer", "42"); P.pick(rnd, "2", "wins", "3")
+        out = P.chat_lookup("10", "1")
+        self.assertEqual(out["status"], "open")
+        self.assertEqual(out["asker_picks"], {"⚽ Top scorer tonight": "Fauz"})
+        self.assertNotIn("everyone_picks", out)
+        none = P.chat_lookup("10", "9")
+        self.assertIn("hasn't made any picks", none["asker_picks"])
+        later = P.chat_lookup("10", "9", now=rnd["closes_at"] + 1)
+        self.assertEqual(later["status"], "locked")
+        self.assertEqual(later["everyone_picks"]["<@2>"], {"✅ How many wins tonight?": "3"})
+        self.assertEqual(P.chat_lookup("99", "1")["status"], "none")
+
+
+    async def test_chat_answers_my_predictions(self):
+        import cogs.chat as C
+        rnd = self.round()
+        P.pick(rnd, "7", "potd", "43")
+        cog = C.ChatCog(SimpleNamespace(get_guild=lambda g: None))
+        call = {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "get_predictions", "args": {}}}]}}]}
+        text = {"candidates": [{"content": {"role": "model", "parts": [{"text": "You went Ali for POTD."}]}}]}
+        cog._call_gemini = AsyncMock(side_effect=[(200, call), (200, text)])
+        status, out = await cog._generate_reply({"contents": []}, {"club_id": CLUB_ID, "name": "MADBOYS FC"},
+                                                "m", "10", None, {}, {}, asker_id="7")
+        self.assertEqual((status, out), (200, "You went Ali for POTD."))
+        sent = cog._call_gemini.await_args_list[1].args[0]["contents"][-1]["parts"][0]["functionResponse"]
+        self.assertEqual(sent["response"]["asker_picks"], {"🌟 Player of the Day": "Ali"})
+
+
 class SessionEndAwardsTests(Base):
     async def test_one_awards_post_with_predictions(self):
         from cogs import session_reports as R
@@ -185,7 +254,7 @@ class SessionEndAwardsTests(Base):
         N.queue("10", "milestone", ["**Fauz** · **100 career goals**"])
         channel = SimpleNamespace(send=AsyncMock())
         guild = SimpleNamespace(id=10)
-        preds = SimpleNamespace(score_session=AsyncMock(return_value=["<@1> **3 pts**"]))
+        preds = SimpleNamespace(post_results=AsyncMock())
         cog = object.__new__(R.SessionReportsCog)
         cog.bot = SimpleNamespace(get_cog=lambda n: preds if n == "PredictionsCog" else None)
         record = R.history("10", sid)[0]
@@ -193,7 +262,8 @@ class SessionEndAwardsTests(Base):
         await cog.post_night_awards(guild, channel, record)                 # once per session
         channel.send.assert_awaited_once()
         names = [f.name for f in channel.send.await_args.kwargs["embed"].fields]
-        self.assertEqual(names, ["🎉 Milestones", "🔮 Predictions"])
+        self.assertEqual(names, ["🎉 Milestones"])                          # predictions get their own post
+        preds.post_results.assert_awaited_once()
 
 
 class DraftLineupAndBotCheckTests(Base):
@@ -226,4 +296,5 @@ class DraftLineupAndBotCheckTests(Base):
             report = permission_report(bot, guild)
         self.assertEqual(report[0][2], [])
         self.assertEqual(report[1][2], ["Read Message History", "Mention @everyone"])
-        self.assertEqual(report[2][2], ["Read Message History"])
+        self.assertEqual((report[2][0], report[2][1].name, report[2][2]), ("Predictions", "general", []))
+        self.assertEqual(report[3][2], ["Read Message History"])

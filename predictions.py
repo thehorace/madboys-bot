@@ -1,7 +1,8 @@
 """
-Predictions game: an hour before kick-off the bot posts (with @everyone) three questions built
-from the attendance sheet, everyone picks until kick-off, and the end-of-night awards post shows
-who called it.
+Predictions game: an hour before kick-off the bot posts (with @everyone) three questions. The player
+menus list tonight's sheet first, then the rest of the linked squad. Everyone picks until kick-off;
+at the end of the night a results post shows everyone's picks and who was spot on or closest.
+The chat can also answer "what are my predictions for tonight?" via chat_lookup().
 
   ⚽ Top scorer tonight     — 3 points (any of the joint top scorers counts)
   🌟 Player of the Day      — 3 points
@@ -211,6 +212,109 @@ def result_lines(session_id: int) -> list[str]:
     if not top:
         top = ["Nobody called it tonight 😅"]
     return top + [f"{len(scored)} predicted · {answer}"]
+
+
+def wins_number(answer: str) -> int:
+    return 10 if answer == "10+" else int(answer)
+
+
+def breakdown(session_id: int) -> Optional[dict]:
+    """Everything the results post needs: what happened, who called each question (or was closest on
+    wins), and every person's picks marked right/wrong with their points. None before scoring."""
+    rnd = get_round(session_id)
+    if not rnd or not rnd["actual"]:
+        return None
+    actual, names = rnd["actual"], rnd["players"]
+    all_picks = picks(session_id)
+    real = min(actual["wins"], 10)
+    people = []
+    for did, answers in all_picks.items():
+        pts, _ = points_for(answers, actual)
+        marks = {}
+        if answers.get("scorer"):
+            marks["scorer"] = (names.get(answers["scorer"], "?"), answers["scorer"] in actual["scorers"])
+        if answers.get("potd"):
+            marks["potd"] = (names.get(answers["potd"], "?"), bool(actual.get("potd")) and answers["potd"] == actual["potd"])
+        if answers.get("wins"):
+            off = abs(wins_number(answers["wins"]) - real)
+            marks["wins"] = (answers["wins"], off)
+        people.append({"discord_id": did, "points": pts, "marks": marks})
+    people.sort(key=lambda p: (-p["points"], p["discord_id"]))
+    win_guesses = [(p["discord_id"], p["marks"]["wins"][1]) for p in people if "wins" in p["marks"]]
+    closest = min((off for _, off in win_guesses), default=None)
+    return {
+        "actual": actual,
+        "people": people,
+        "scorer_right": [p["discord_id"] for p in people if p["marks"].get("scorer", ("", False))[1]],
+        "potd_right": [p["discord_id"] for p in people if p["marks"].get("potd", ("", False))[1]],
+        "wins_exact": [d for d, off in win_guesses if off == 0],
+        "wins_closest": [d for d, off in win_guesses if closest and off == closest],
+        "wins_closest_off": closest,
+        "perfect": [p["discord_id"] for p in people
+                    if len(p["marks"]) == 3 and p["marks"]["scorer"][1] and p["marks"]["potd"][1]
+                    and p["marks"]["wins"][1] == 0],
+    }
+
+
+def latest_round(guild_id: str) -> Optional[dict]:
+    """The guild's current round: an open one if there is one, else the most recent."""
+    ensure_schema()
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT p.*, s.starts_at AS session_kickoff, COALESCE(s.cancelled,0) AS session_cancelled
+               FROM prediction_rounds p LEFT JOIN sessions s ON s.id=p.session_id
+               WHERE p.guild_id=? ORDER BY p.closed ASC, p.closes_at DESC LIMIT 1""", (str(guild_id),)).fetchone()
+    return _round(row)
+
+
+def _named(answers: dict, names: dict) -> dict:
+    return {QUESTIONS[q]: (names.get(a, a) if q != "wins" else a) for q, a in answers.items() if q in QUESTIONS}
+
+
+def chat_lookup(guild_id: str, asker_id: Optional[str], now: Optional[float] = None) -> dict:
+    """Facts for the AI chat: the asker's picks for the current/latest round, everyone's once picks have
+    locked at kick-off (they stay hidden before that), and the results when it's been scored."""
+    now = time.time() if now is None else now
+    rnd = latest_round(guild_id)
+    if not rnd:
+        return {"status": "none", "note": f"No predictions round has run yet. They open {OPEN_MINUTES} minutes "
+                                         "before kick-off of each session."}
+    kickoff = rnd.get("session_kickoff") or rnd["closes_at"]
+    if rnd.get("session_cancelled"):
+        status = "cancelled"
+    elif rnd["actual"]:
+        status = "scored"
+    elif rnd["closed"] or now >= kickoff:
+        status = "locked"
+    else:
+        status = "open"
+    all_picks = picks(rnd["session_id"])
+    names = rnd["players"]
+    out = {"status": status, "kickoff_unix": kickoff, "people_who_predicted": len(all_picks),
+           "points": "Top scorer 3 · Player of the Day 3 · Wins 2 exact / 1 if off by one"}
+    if rnd.get("message_id"):
+        out["predictions_post"] = f"https://discord.com/channels/{rnd['guild_id']}/{rnd['channel_id']}/{rnd['message_id']}"
+    mine = all_picks.get(str(asker_id)) if asker_id else None
+    out["asker_picks"] = _named(mine, names) if mine else "The asker hasn't made any picks for this round."
+    if status == "open":
+        out["others_picks"] = "Hidden until kick-off, so nobody can copy."
+        if not mine:
+            out["how_to_pick"] = "Use the menus on the predictions post before kick-off."
+    elif all_picks:
+        out["everyone_picks"] = {f"<@{did}>": _named(a, names) for did, a in all_picks.items()}
+    if status == "scored":
+        b = breakdown(rnd["session_id"])
+        a = b["actual"]
+        out["answers"] = {"top_scorer": ", ".join(a.get("scorer_names") or []) or "nobody",
+                          "top_scorer_goals": a["top_goals"], "player_of_the_day": a.get("potd_name") or "—",
+                          "wins": a["wins"]}
+        out["points_tonight"] = {f"<@{p['discord_id']}>": p["points"] for p in b["people"]}
+        out["spot_on_wins"] = [f"<@{d}>" for d in b["wins_exact"]]
+        if not b["wins_exact"] and b["wins_closest"]:
+            out["closest_on_wins"] = {"who": [f"<@{d}>" for d in b["wins_closest"]], "off_by": b["wins_closest_off"]}
+    out["how_to_answer"] = ("Answer from these facts only. Mentions like <@id> can be written as-is; Discord shows "
+                            "the name. Use <t:kickoff_unix:R> for the kick-off time.")
+    return out
 
 
 def leaderboard(guild_id: str, since: int) -> list[tuple[str, int, int]]:
